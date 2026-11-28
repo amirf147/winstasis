@@ -4,6 +4,8 @@
 
 **Amends:** [ADR-0009](0009-two-pass-window-matching.md), [ADR-0010](0010-minimized-window-geometry-and-tool-window-filtering.md)
 
+**Amended by:** [ADR-0012](0012-snapped-window-geometry-and-dwm-frame-alignment.md), [ADR-0014](0014-click-through-overlay-exclusion-and-classifier-extraction.md) (policy extracted to `WindowClassifier` with unconditional `WS_EX_LAYERED | WS_EX_TRANSPARENT` exclusion)
+
 ## Context
 In [Issue #3](https://github.com/amirf147/winstasis/issues/3), users reported secondary floating windows persisting on screen after restoration. Investigation revealed that voice dictation utilities (such as ClickUp Brain MAX Talk to Text) maintain detached floating volume meters and push-to-talk pill overlays (`FLUTTER_RUNNER_WIN32_WINDOW`).
 

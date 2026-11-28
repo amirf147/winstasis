@@ -6,6 +6,8 @@ Date: 2026-05-26
 
 Accepted
 
+**Amended by:** [ADR-0011](0011-structural-application-window-filtering.md), [ADR-0012](0012-snapped-window-geometry-and-dwm-frame-alignment.md), [ADR-0014](0014-click-through-overlay-exclusion-and-classifier-extraction.md) (capture refactored out of `Program.cs` into `WindowCapturer`; classification extracted into `WindowClassifier`)
+
 ## Context
 
 The `winst` application is tightly coupled to the Windows Operating System through direct use of Win32 APIs (via P/Invoke in `user32.dll`) and undocumented COM interfaces (via `Slions.VirtualDesktop`). 

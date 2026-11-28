@@ -13,7 +13,8 @@
 * **DWM Frame Margin Compensation:** Automatically compensates for Windows 10 and 11 invisible resize borders (`SM_CXSIZEFRAME + SM_CXPADDEDBORDER`). Adjacent snapped windows align flush with zero pixel overlap.
 * **Ultrawide Snapped Column Persistence:** Preserves active snapped column and grid layouts on 21:9 and 32:9 displays without reverting to outdated pre-snap floating sizes.
 * **Per-Monitor V2 DPI Awareness:** Initializes process-level DPI context to ensure coordinate calculations, monitor boundaries, and DWM bounds operate in physical screen pixels across displays with disparate scaling factors.
-* **Two-Pass Hybrid Matching:** Pass 1 validates active handles against top-level application criteria (`WS_EX_APPWINDOW`, ownership, and cloaking) and exact titles. Pass 2 provides fallback process matching while excluding non-activating overlays, tool windows (`WS_EX_TOOLWINDOW`), and background helper hosts.
+* **Two-Stage Multi-Signal Bipartite Matching:** Stage 1 validates live handles with `WindowClassifier` and claims verified intra-session windows via kernel `InstanceToken` properties (`SetPropW`/`GetPropW`). Stage 2 groups remaining windows by process and solves global maximum-weight assignment (Hungarian algorithm) across exact captions, cohort-relative workspace anchors, shallow UIA tab overlap, 3-way contextual geometry, and virtual desktop affinity.
+* **Structural Window Classification:** Filters out click-through HUD overlays (`WS_EX_LAYERED | WS_EX_TRANSPARENT`), tool windows (`WS_EX_TOOLWINDOW`), non-activating popups (`WS_EX_NOACTIVATE`), owned surfaces, and app-cloaked frames across capture and restore without hardcoded title or process exclusions.
 * **Omniscient Workspace Tracking:** Captures and restores window assignments across all Windows Virtual Desktops using COM interfaces, correctly reapplying pinned window states.
 * **Diagnostic Telemetry:** Provides structured `--verbose` output detailing HWNDs, window class names, Win32 style flags, DWM bounds, margin calculations, and matching pass reasons.
 
@@ -80,8 +81,12 @@ Profiles are serialized as human-readable JSON files inside `%LOCALAPPDATA%\WinS
     {
       "TargetId": 1,
       "Hwnd": 462104,
+      "InstanceToken": 7491028374910283,
       "ProcessName": "WindowsTerminal",
       "WindowTitle": "PowerShell",
+      "Tabs": [
+        "PowerShell"
+      ],
       "X": 0,
       "Y": 0,
       "Width": 960,
@@ -100,5 +105,5 @@ Profiles are serialized as human-readable JSON files inside `%LOCALAPPDATA%\WinS
 
 ## 🛤️ Future Directions & Offshoots
 * **[vdtree: Verbose Window Inspector](https://github.com/amirf147/vdtree):** A read-only CLI tool providing structured metadata about the Windows desktop layer in a human-readable tree format.
-* **[Caster UIA Context Engine](docs/research_ui_automation_vs_win32.md):** A service utilizing Microsoft UI Automation to track keyboard focus inside specific application panes for context-aware speech grammars.
+* **Caster UIA Context Engine:** A service utilizing Microsoft UI Automation to track keyboard focus inside specific application panes for context-aware speech grammars.
 * **Multi-Monitor Hardware Topology Mapping:** Investigating physical display EDID persistence and connection-loss remapping across dynamic docking events.

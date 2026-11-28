@@ -4,6 +4,8 @@
 
 **Amends:** [ADR-0009](0009-two-pass-window-matching.md)
 
+**Amended by:** [ADR-0011](0011-structural-application-window-filtering.md), [ADR-0012](0012-snapped-window-geometry-and-dwm-frame-alignment.md)
+
 ## Context
 Following the release of v1.0.1, [@MrMxyzptlk](https://github.com/MrMxyzptlk) identified two related regressions in [Issue #3](https://github.com/amirf147/winstasis/issues/3) and [Issue #4](https://github.com/amirf147/winstasis/issues/4):
 1. **Minimized Window Geometry Corruption (Issue #4):** During `save`, `GetWindowRect` returns off-screen placeholder coordinates `(-32000, -32000)` with compact icon dimensions (136 to 170 pixels wide by 28 to 39 pixels high) for minimized applications (`ShowCmd == 2`). During `restore`, `ClampToNearestMonitor` shifts these coordinates onto visible monitor bounds, setting `NormalPosition` to the placeholder rectangle. When the user subsequently unminimizes the window from the taskbar, Windows restores the application as a tiny unclickable box.

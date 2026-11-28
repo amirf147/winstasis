@@ -2,6 +2,8 @@
 
 **Status:** Accepted
 
+**Amended by:** [ADR-0007](0007-undocumented-com-interface.md) (replaced official `MoveWindowToDesktop` and registry parsing with `IVirtualDesktopManagerInternal` via `Slions.VirtualDesktop`)
+
 ## Context
 When running `EnumWindows`, the Windows API returns all top-level windows across *all* Virtual Desktops. If we do not explicitly track which desktop a window belongs to, restoring a session will "mash" all windows onto the current active desktop, defeating the purpose of multi-workspace management. 
 

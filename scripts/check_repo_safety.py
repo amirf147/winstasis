@@ -9,26 +9,16 @@ Inspects tracked repository files for:
 2. Active OS username string components.
 3. Secrets, API keys, private keys, JWT tokens, and plain personal email addresses.
 4. Tracked binary artifacts, build outputs, and large blobs.
-5. Optional manifest and package descriptor integrity.
 """
 
 import argparse
 import getpass
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Dict, List, Optional, Set, Tuple
-
-try:
-    import tomllib
-except ModuleNotFoundError:
-    try:
-        import tomli as tomllib
-    except ModuleNotFoundError:
-        tomllib = None
+from typing import List, Optional, Set, Tuple
 
 IGNORED_DIRS: Set[str] = {
     ".git",
@@ -46,7 +36,6 @@ IGNORED_DIRS: Set[str] = {
     "env",
     "dist",
     "build",
-    ".agents",
 }
 
 IGNORED_EXTENSIONS: Set[str] = {
@@ -215,64 +204,15 @@ def check_file_hygiene(repo_root: Path, rel_path: str) -> List[str]:
     return violations
 
 
-def check_manifest_integrity(repo_root: Path) -> List[str]:
-    violations: List[str] = []
-    manifest_path = repo_root / "manifest.json"
-    if not manifest_path.exists():
-        return violations
-
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        plugins = data.get("plugins", {})
-        if not isinstance(plugins, dict):
-            violations.append("manifest.json: 'plugins' key must be an object dictionary")
-            return violations
-
-        for plugin_name, meta in plugins.items():
-            rel_dir = meta.get("path", f"plugins/{plugin_name}")
-            plugin_dir = repo_root / rel_dir
-
-            if not plugin_dir.exists():
-                violations.append(f"manifest.json: Plugin '{plugin_name}' path does not exist on disk: {rel_dir}")
-                continue
-
-            metadata_toml = plugin_dir / "metadata.toml"
-            if not metadata_toml.exists():
-                violations.append(f"manifest.json: Plugin '{plugin_name}' missing metadata.toml at {metadata_toml}")
-                continue
-
-            if tomllib:
-                try:
-                    with open(metadata_toml, "rb") as mf:
-                        mdata = tomllib.load(mf)
-                    if mdata.get("name") != plugin_name:
-                        violations.append(
-                            f"{rel_dir}/metadata.toml: Name mismatch (declared '{mdata.get('name')}', expected '{plugin_name}')"
-                        )
-                except Exception as mex:
-                    violations.append(f"{rel_dir}/metadata.toml: Parse error ({mex})")
-
-    except Exception as ex:
-        violations.append(f"manifest.json: Parse failed ({ex})")
-
-    return violations
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Repository Safety, Secret & Path Hygiene Scanner")
     parser.add_argument("--repo-root", default=None, help="Root directory of the repository to scan")
-    parser.add_argument("--skip-manifest", action="store_true", help="Skip manifest integrity checks")
     args = parser.parse_args()
 
     repo_root = resolve_repo_root(args.repo_root)
     print(f"Scanning repository for safety, secrets, and path hygiene: {repo_root}")
 
     all_violations: List[str] = []
-
-    if not args.skip_manifest:
-        all_violations.extend(check_manifest_integrity(repo_root))
 
     tracked_files = get_git_tracked_files(repo_root)
     for rel_path in tracked_files:
