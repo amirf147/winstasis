@@ -2,7 +2,7 @@
 
 **A lightweight, native C# Window Session Manager built for power users.**
 
-![WinStasis Screenshot](docs/assets/winstasis-image.jpg)
+![WinStasis Window Session Management Overview](docs/assets/winstasis-image.jpg)
 
 `winst` is a command-line utility designed to capture, save, and reliably restore the exact positions, sizes, states, and **Virtual Desktops** of Windows applications. It is built to maintain workspace state across reboots and ensure that application layouts, development environments, and auxiliary tools remain precisely where they belong.
 
