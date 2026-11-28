@@ -35,6 +35,7 @@ namespace WinStasis.Interfaces
         WindowRect GetVisibleWindowBounds(long hwnd);
         WindowFrameMargins GetFrameMargins(long hwnd);
         bool SetWindowPosition(long hwnd, WindowRect win32Rect);
+        int GetLastOsError();
         WindowDiagnostics GetWindowDiagnostics(long hwnd);
     }
 }

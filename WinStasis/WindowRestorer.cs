@@ -57,6 +57,7 @@ namespace WinStasis
                 WindowDiagnostics? preDiag = verbose ? _env.GetWindowDiagnostics(hWnd) : null;
 
                 // Workspace Assignment
+                bool desktopMoveFailed = false;
                 if (win.IsPinned)
                 {
                     _env.PinWindow(hWnd);
@@ -70,7 +71,7 @@ namespace WinStasis
 
                     if (win.DesktopId != Guid.Empty)
                     {
-                        _env.MoveWindowToDesktop(hWnd, win.DesktopId);
+                        desktopMoveFailed = !_env.MoveWindowToDesktop(hWnd, win.DesktopId);
                     }
                 }
 
@@ -112,9 +113,10 @@ namespace WinStasis
                 }
 
                 // Step 1: SetWindowPlacement
-                bool result = _env.SetWindowPlacement(hWnd, placement);
+                bool placementResult = _env.SetWindowPlacement(hWnd, placement);
+                int placementError = placementResult ? 0 : _env.GetLastOsError();
 
-                if (result && win.InstanceToken != 0)
+                if (placementResult && win.InstanceToken != 0)
                 {
                     _env.SetWindowInstanceToken(hWnd, win.InstanceToken);
                 }
@@ -122,8 +124,12 @@ namespace WinStasis
                 WindowFrameMargins margins = default;
                 WindowRect compensatedWin32Rect = default;
 
-                // Steps 2 & 3: DWM Frame Margin Expansion & SetWindowPosition
-                if (result && win.ShowCmd == 1 && !isCorruptedMinimizedRect)
+                // Steps 2 & 3: DWM Frame Margin Expansion & SetWindowPosition (use post-override placement.ShowCmd)
+                bool needsDwmCompensation = placement.ShowCmd == 1 && !isCorruptedMinimizedRect;
+                bool positionResult = true;
+                int positionError = 0;
+
+                if (placementResult && needsDwmCompensation)
                 {
                     margins = _env.GetFrameMargins(hWnd);
                     compensatedWin32Rect = new WindowRect(
@@ -132,8 +138,14 @@ namespace WinStasis
                         targetRect.Right + margins.Right,
                         targetRect.Bottom + margins.Bottom
                     );
-                    _env.SetWindowPosition(hWnd, compensatedWin32Rect);
+                    positionResult = _env.SetWindowPosition(hWnd, compensatedWin32Rect);
+                    if (!positionResult)
+                    {
+                        positionError = _env.GetLastOsError();
+                    }
                 }
+
+                bool result = placementResult && (!needsDwmCompensation || positionResult);
 
                 if (result)
                 {
@@ -147,15 +159,32 @@ namespace WinStasis
 
                 if (verbose && preDiag != null)
                 {
+                    WindowDiagnostics postDiag = _env.GetWindowDiagnostics(hWnd);
                     string matchReason = matchReasons.TryGetValue(win.TargetId, out var reason) ? reason : "Unknown";
                     Console.WriteLine($"    Match: {matchReason} -> HWND 0x{hWnd:X} (Class: \"{preDiag.ClassName}\", Title: \"{_env.GetWindowTitle(hWnd)}\")");
                     Console.WriteLine($"    Styles: Style=0x{preDiag.Style:X8}, ExStyle=0x{preDiag.ExStyle:X8}");
                     Console.WriteLine($"    Pre-Restore Bounds: Win32=({preDiag.RawWin32Rect.Left},{preDiag.RawWin32Rect.Top} {preDiag.RawWin32Rect.Width}x{preDiag.RawWin32Rect.Height}) | DWM=({preDiag.VisibleDwmRect.Left},{preDiag.VisibleDwmRect.Top} {preDiag.VisibleDwmRect.Width}x{preDiag.VisibleDwmRect.Height})");
                     Console.WriteLine($"    Target Clamping: Saved=({rawTargetRect.Left},{rawTargetRect.Top} {rawTargetRect.Width}x{rawTargetRect.Height}) -> Clamped=({targetRect.Left},{targetRect.Top} {targetRect.Width}x{targetRect.Height})");
 
-                    if (win.ShowCmd == 1 && !isCorruptedMinimizedRect)
+                    if (needsDwmCompensation)
                     {
                         Console.WriteLine($"    DWM Compensation: Margins(L={margins.Left}, T={margins.Top}, R={margins.Right}, B={margins.Bottom}) -> Applied Win32=({compensatedWin32Rect.Left},{compensatedWin32Rect.Top} {compensatedWin32Rect.Width}x{compensatedWin32Rect.Height})");
+                    }
+
+                    Console.WriteLine($"    Post-Restore Bounds: Win32=({postDiag.RawWin32Rect.Left},{postDiag.RawWin32Rect.Top} {postDiag.RawWin32Rect.Width}x{postDiag.RawWin32Rect.Height}) | DWM=({postDiag.VisibleDwmRect.Left},{postDiag.VisibleDwmRect.Top} {postDiag.VisibleDwmRect.Width}x{postDiag.VisibleDwmRect.Height})");
+
+                    if (desktopMoveFailed)
+                    {
+                        Console.WriteLine($"    Workspace Fallback: Could not move window to desktop {win.DesktopId}; restored on active desktop.");
+                    }
+
+                    if (!placementResult)
+                    {
+                        Console.WriteLine($"    Error: SetWindowPlacement failed (Win32Error={placementError}).");
+                    }
+                    else if (needsDwmCompensation && !positionResult)
+                    {
+                        Console.WriteLine($"    Error: SetWindowPosition failed (Win32Error={positionError}).");
                     }
                 }
             }

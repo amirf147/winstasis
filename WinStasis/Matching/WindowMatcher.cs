@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using WinStasis.Geometry;
 using WinStasis.Interfaces;
 using WinStasis.Models;
 
@@ -175,41 +176,13 @@ namespace WinStasis.Matching
                 // 1. Lazy Tab Fetch
                 bool fetchTabs = (m > 1 && k > 1);
 
-                // 2. Comparable Live Geometry Extraction (ADR-0012)
+                // 2. Comparable Live Geometry Extraction (ADR-0012, ADR-0014)
                 var liveCandidates = new List<LiveCandidate>(k);
                 foreach (long hWnd in cohortCandidates)
                 {
                     WindowPlacement placement = _env.GetWindowPlacement(hWnd);
                     int showCmd = placement.ShowCmd;
-                    WindowRect bounds;
-
-                    if (showCmd == 1)
-                    {
-                        bounds = _env.GetVisibleWindowBounds(hWnd);
-                    }
-                    else if (showCmd == 2)
-                    {
-                        bounds = placement.NormalPosition;
-                    }
-                    else // showCmd == 3 (Maximized)
-                    {
-                        bounds = placement.NormalPosition;
-                        WindowRect normWorkArea = _env.GetWorkAreaForRect(placement.NormalPosition);
-                        WindowRect activeWorkArea = _env.GetWorkAreaForRect(_env.GetWindowBounds(hWnd));
-
-                        if (normWorkArea.Left != activeWorkArea.Left || normWorkArea.Top != activeWorkArea.Top)
-                        {
-                            int width = placement.NormalPosition.Width;
-                            int height = placement.NormalPosition.Height;
-                            int offsetX = placement.NormalPosition.Left - normWorkArea.Left;
-                            int offsetY = placement.NormalPosition.Top - normWorkArea.Top;
-                            int maxLeft = Math.Max(activeWorkArea.Left, activeWorkArea.Right - width);
-                            int maxTop = Math.Max(activeWorkArea.Top, activeWorkArea.Bottom - height);
-                            int x = Math.Clamp(activeWorkArea.Left + offsetX, activeWorkArea.Left, maxLeft);
-                            int y = Math.Clamp(activeWorkArea.Top + offsetY, activeWorkArea.Top, maxTop);
-                            bounds = new WindowRect(x, y, x + width, y + height);
-                        }
-                    }
+                    WindowRect bounds = WindowGeometryExtractor.ExtractContextualBounds(_env, hWnd, placement);
 
                     Guid desktopId = _env.GetWindowDesktopId(hWnd);
                     string title = _env.GetWindowTitle(hWnd);

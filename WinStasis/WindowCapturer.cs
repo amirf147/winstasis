@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using WinStasis.Geometry;
 using WinStasis.Interfaces;
 using WinStasis.Models;
 
@@ -30,44 +31,12 @@ namespace WinStasis
                     processName = "Unknown";
 
                 WindowPlacement placement = _env.GetWindowPlacement(hwnd);
+                WindowRect contextualBounds = WindowGeometryExtractor.ExtractContextualBounds(_env, hwnd, placement);
 
-                int x, y, width, height;
-
-                if (placement.ShowCmd == 2) // Minimized
-                {
-                    x = placement.NormalPosition.Left;
-                    y = placement.NormalPosition.Top;
-                    width = placement.NormalPosition.Width;
-                    height = placement.NormalPosition.Height;
-                }
-                else if (placement.ShowCmd == 3) // Maximized
-                {
-                    x = placement.NormalPosition.Left;
-                    y = placement.NormalPosition.Top;
-                    width = placement.NormalPosition.Width;
-                    height = placement.NormalPosition.Height;
-
-                    WindowRect normWorkArea = _env.GetWorkAreaForRect(placement.NormalPosition);
-                    WindowRect activeWorkArea = _env.GetWorkAreaForRect(_env.GetWindowBounds(hwnd));
-
-                    if (normWorkArea.Left != activeWorkArea.Left || normWorkArea.Top != activeWorkArea.Top)
-                    {
-                        int offsetX = placement.NormalPosition.Left - normWorkArea.Left;
-                        int offsetY = placement.NormalPosition.Top - normWorkArea.Top;
-                        int maxLeft = Math.Max(activeWorkArea.Left, activeWorkArea.Right - width);
-                        int maxTop = Math.Max(activeWorkArea.Top, activeWorkArea.Bottom - height);
-                        x = Math.Clamp(activeWorkArea.Left + offsetX, activeWorkArea.Left, maxLeft);
-                        y = Math.Clamp(activeWorkArea.Top + offsetY, activeWorkArea.Top, maxTop);
-                    }
-                }
-                else // ShowCmd == 1 (Normal / Snapped, or default)
-                {
-                    WindowRect visibleBounds = _env.GetVisibleWindowBounds(hwnd);
-                    x = visibleBounds.Left;
-                    y = visibleBounds.Top;
-                    width = visibleBounds.Width;
-                    height = visibleBounds.Height;
-                }
+                int x = contextualBounds.Left;
+                int y = contextualBounds.Top;
+                int width = contextualBounds.Width;
+                int height = contextualBounds.Height;
 
                 if (width <= 0 || height <= 0)
                     continue;

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using WinStasis.Classification;
 using WinStasis.Interfaces;
 using WinStasis.Models;
 
@@ -13,11 +14,14 @@ namespace WinStasis.Adapters
         private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
         private const string InstanceTokenPropName = "WinStasis.InstanceToken";
         private readonly VirtualDesktopHelper _desktopHelper;
+        private int _lastOsError;
 
         public WindowsEnvironmentAdapter()
         {
             _desktopHelper = new VirtualDesktopHelper();
         }
+
+        public int GetLastOsError() => _lastOsError;
 
         public bool IsWindowAlive(long hwnd) => IsWindow((IntPtr)hwnd);
 
@@ -57,48 +61,14 @@ namespace WinStasis.Adapters
                 return false;
 
             string processName = GetWindowProcessName(hwnd);
-            if (processName == "TextInputHost" || processName == "ApplicationFrameHost")
-                return false;
-
+            long style = GetWindowLongPtr(hWnd, GWL_STYLE).ToInt64();
             long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
-            bool isAppWindow = (exStyle & WS_EX_APPWINDOW) != 0;
-
-            if (!isAppWindow)
-            {
-                if ((exStyle & WS_EX_TOOLWINDOW) != 0)
-                    return false;
-
-                if ((exStyle & WS_EX_NOACTIVATE) != 0)
-                    return false;
-
-                IntPtr owner = GetWindow(hWnd, GW_OWNER);
-                if (owner != IntPtr.Zero)
-                    return false;
-
-                IntPtr rootOwner = GetAncestor(hWnd, GA_ROOTOWNER);
-                if (rootOwner != IntPtr.Zero && rootOwner != hWnd)
-                    return false;
-
-                long style = GetWindowLongPtr(hWnd, GWL_STYLE).ToInt64();
-                if ((style & WS_CHILD) != 0)
-                    return false;
-
-                if ((style & WS_POPUP) != 0)
-                {
-                    bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
-                    bool hasThickFrame = (style & WS_THICKFRAME) != 0;
-                    bool hasMinMax = ((style & WS_MINIMIZEBOX) != 0) || ((style & WS_MAXIMIZEBOX) != 0);
-                    if (!hasCaption && !hasThickFrame && !hasMinMax)
-                        return false;
-                }
-            }
+            IntPtr owner = GetWindow(hWnd, GW_OWNER);
+            IntPtr rootOwner = GetAncestor(hWnd, GA_ROOTOWNER);
 
             int cloaked = 0;
             int hr = DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int));
-            if (hr == 0 && ((cloaked & DWM_CLOAKED_APP) != 0 || (cloaked & DWM_CLOAKED_INHERITED) != 0))
-            {
-                return false;
-            }
+            int cloakedFlags = hr == 0 ? cloaked : 0;
 
             NATIVE_WINDOWPLACEMENT placement = new() { length = Marshal.SizeOf<NATIVE_WINDOWPLACEMENT>() };
             GetWindowPlacement(hWnd, ref placement);
@@ -116,10 +86,21 @@ namespace WinStasis.Adapters
                 height = rect.Bottom - rect.Top;
             }
 
-            if (width <= 0 || height <= 0)
-                return false;
+            var metadata = new WindowMetadata(
+                IsAlive: true,
+                IsVisible: true,
+                Title: title,
+                ProcessName: processName,
+                Style: style,
+                ExStyle: exStyle,
+                HasOwner: owner != IntPtr.Zero,
+                HasExternalRootOwner: rootOwner != IntPtr.Zero && rootOwner != hWnd,
+                CloakedFlags: cloakedFlags,
+                Width: width,
+                Height: height
+            );
 
-            return true;
+            return WindowClassifier.IsAppWindow(metadata);
         }
 
         public IEnumerable<long> GetVisibleWindows()
@@ -229,7 +210,9 @@ namespace WinStasis.Adapters
                 Bottom = placement.NormalPosition.Bottom
             };
 
-            return SetWindowPlacement((IntPtr)hwnd, ref nativePlacement);
+            bool ok = SetWindowPlacement((IntPtr)hwnd, ref nativePlacement);
+            _lastOsError = ok ? 0 : Marshal.GetLastWin32Error();
+            return ok;
         }
 
         public WindowRect GetWindowBounds(long hwnd)
@@ -271,7 +254,7 @@ namespace WinStasis.Adapters
 
         public bool SetWindowPosition(long hwnd, WindowRect win32Rect)
         {
-            return SetWindowPos(
+            bool ok = SetWindowPos(
                 (IntPtr)hwnd,
                 IntPtr.Zero,
                 win32Rect.Left,
@@ -280,6 +263,8 @@ namespace WinStasis.Adapters
                 win32Rect.Height,
                 SWP_NOZORDER | SWP_NOACTIVATE
             );
+            _lastOsError = ok ? 0 : Marshal.GetLastWin32Error();
+            return ok;
         }
 
         public WindowDiagnostics GetWindowDiagnostics(long hwnd)
@@ -368,20 +353,7 @@ namespace WinStasis.Adapters
         private const uint GW_OWNER = 4;
         private const uint GA_ROOTOWNER = 3;
 
-        private const long WS_CHILD = 0x40000000L;
-        private const long WS_POPUP = 0x80000000L;
-        private const long WS_CAPTION = 0x00C00000L;
-        private const long WS_THICKFRAME = 0x00040000L;
-        private const long WS_MINIMIZEBOX = 0x00020000L;
-        private const long WS_MAXIMIZEBOX = 0x00010000L;
-
-        private const long WS_EX_TOOLWINDOW = 0x00000080L;
-        private const long WS_EX_APPWINDOW = 0x00040000L;
-        private const long WS_EX_NOACTIVATE = 0x08000000L;
-
         private const int DWMWA_CLOAKED = 14;
-        private const int DWM_CLOAKED_APP = 0x00000001;
-        private const int DWM_CLOAKED_INHERITED = 0x00000004;
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -405,7 +377,7 @@ namespace WinStasis.Adapters
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool GetWindowPlacement(IntPtr hWnd, ref NATIVE_WINDOWPLACEMENT lpwndpl);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetWindowPlacement(IntPtr hWnd, [In] ref NATIVE_WINDOWPLACEMENT lpwndpl);
 

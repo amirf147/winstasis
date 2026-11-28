@@ -41,6 +41,10 @@ namespace WinStasis.Tests
         public Dictionary<long, WindowPlacement> AppliedPlacements { get; } = new();
         public Dictionary<long, WindowRect> AppliedPositions { get; } = new();
         public Dictionary<Guid, int> DesktopNumbers { get; } = new();
+        public int LastOsError { get; set; }
+        public bool FailSetWindowPlacement { get; set; }
+        public bool FailSetWindowPosition { get; set; }
+        public bool FailMoveWindowToDesktop { get; set; }
 
         public bool IsWindowAlive(long hwnd) => Windows.TryGetValue(hwnd, out var w) && w.IsAlive;
 
@@ -86,6 +90,7 @@ namespace WinStasis.Tests
 
         public bool MoveWindowToDesktop(long hwnd, Guid targetDesktopId)
         {
+            if (FailMoveWindowToDesktop) return false;
             if (Windows.TryGetValue(hwnd, out var w))
             {
                 w.DesktopId = targetDesktopId;
@@ -116,6 +121,7 @@ namespace WinStasis.Tests
 
         public bool SetWindowPlacement(long hwnd, WindowPlacement placement)
         {
+            if (FailSetWindowPlacement) return false;
             if (Windows.TryGetValue(hwnd, out var w))
             {
                 w.Placement = placement;
@@ -169,6 +175,7 @@ namespace WinStasis.Tests
 
         public bool SetWindowPosition(long hwnd, WindowRect win32Rect)
         {
+            if (FailSetWindowPosition) return false;
             if (Windows.TryGetValue(hwnd, out var w))
             {
                 w.WindowBounds = win32Rect;
@@ -177,6 +184,8 @@ namespace WinStasis.Tests
             }
             return false;
         }
+
+        public int GetLastOsError() => LastOsError;
 
         public WindowDiagnostics GetWindowDiagnostics(long hwnd)
         {
@@ -909,6 +918,163 @@ namespace WinStasis.Tests
             Assert.Contains("Pre-Restore Bounds:", output);
             Assert.Contains("Target Clamping:", output);
             Assert.Contains("DWM Compensation:", output);
+            Assert.Contains("Post-Restore Bounds:", output);
+        }
+
+        [Fact]
+        public void Restore_TargetFlag_ContextuallyUnminimizesWindow_AppliesDwmFrameMarginCompensation()
+        {
+            var env = new FakeWindowingEnvironment();
+            env.Windows[9601] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 9601,
+                ProcessName = "terminal",
+                Title = "Windows Terminal",
+                FrameMargins = new WindowFrameMargins(7, 0, 7, 7),
+                Placement = new WindowPlacement
+                {
+                    ShowCmd = 2,
+                    NormalPosition = new WindowRect(100, 100, 1100, 800)
+                }
+            };
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "test-target-dwm",
+                Windows = new[]
+                {
+                    new WindowRecord
+                    {
+                        TargetId = 1,
+                        Hwnd = 9601,
+                        ProcessName = "terminal",
+                        WindowTitle = "Windows Terminal",
+                        X = 0,
+                        Y = 0,
+                        Width = 960,
+                        Height = 1040,
+                        ShowCmd = 2
+                    }
+                }
+            };
+
+            var restorer = new WindowRestorer(env);
+            restorer.Restore(profile, targetId: 1);
+
+            Assert.True(env.AppliedPlacements.ContainsKey(9601));
+            Assert.Equal(1, env.AppliedPlacements[9601].ShowCmd);
+            Assert.True(env.AppliedPositions.ContainsKey(9601));
+            Assert.Equal(new WindowRect(-7, 0, 967, 1047), env.AppliedPositions[9601]);
+        }
+
+        [Fact]
+        public void Restore_WhenSetWindowPositionFails_ReportsFailedAndLogsWin32Error()
+        {
+            var env = new FakeWindowingEnvironment
+            {
+                FailSetWindowPosition = true,
+                LastOsError = 5 // ERROR_ACCESS_DENIED (UIPI)
+            };
+
+            env.Windows[9701] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 9701,
+                ProcessName = "elevatedapp",
+                Title = "Elevated App",
+                FrameMargins = new WindowFrameMargins(7, 0, 7, 7),
+                Placement = new WindowPlacement
+                {
+                    ShowCmd = 1,
+                    NormalPosition = new WindowRect(100, 100, 900, 700)
+                }
+            };
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "test-uipi",
+                Windows = new[]
+                {
+                    new WindowRecord
+                    {
+                        TargetId = 1,
+                        Hwnd = 9701,
+                        ProcessName = "elevatedapp",
+                        WindowTitle = "Elevated App",
+                        X = 100,
+                        Y = 100,
+                        Width = 800,
+                        Height = 600,
+                        ShowCmd = 1
+                    }
+                }
+            };
+
+            var restorer = new WindowRestorer(env);
+            var originalOut = Console.Out;
+            using var sw = new System.IO.StringWriter();
+            try
+            {
+                Console.SetOut(sw);
+                restorer.Restore(profile, verbose: true);
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+            }
+
+            string output = sw.ToString();
+            Assert.Contains("[Failed]    [01] elevatedapp.exe", output);
+            Assert.Contains("SetWindowPosition failed (Win32Error=5)", output);
+            Assert.Contains("Post-Restore Bounds:", output);
+        }
+
+        [Fact]
+        public void Restore_LegacyProfileContainingClickThroughOverlay_SkipsOverlayWithoutMutation()
+        {
+            var env = new FakeWindowingEnvironment();
+            // Live SuperWhisper mini-bar rejected by WindowClassifier (IsApp = false)
+            env.Windows[9801] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 9801,
+                InstanceToken = 0x2465723D925F8647L,
+                ProcessName = "Superwhisper",
+                Title = "Superwhisper",
+                IsApp = false,
+                Placement = new WindowPlacement
+                {
+                    ShowCmd = 1,
+                    NormalPosition = new WindowRect(13, -433, 238, 539)
+                }
+            };
+
+            // Legacy profile saved prior to ADR-0014 containing the mini-bar record
+            var profile = new SessionProfile
+            {
+                ProfileName = "legacy-superwhisper",
+                Windows = new[]
+                {
+                    new WindowRecord
+                    {
+                        TargetId = 1,
+                        Hwnd = 9801,
+                        InstanceToken = 0x2465723D925F8647L,
+                        ProcessName = "Superwhisper",
+                        WindowTitle = "Superwhisper",
+                        X = 1632,
+                        Y = 682,
+                        Width = 225,
+                        Height = 972,
+                        ShowCmd = 1
+                    }
+                }
+            };
+
+            var restorer = new WindowRestorer(env);
+            restorer.Restore(profile);
+
+            // Overlay must never be claimed or moved even when HWND and InstanceToken match
+            Assert.False(env.AppliedPlacements.ContainsKey(9801));
+            Assert.False(env.AppliedPositions.ContainsKey(9801));
         }
     }
 }
