@@ -4,11 +4,13 @@ namespace WinStasis.Matching
 {
     /// <summary>
     /// Kuhn-Munkres (Hungarian) maximum-weight bipartite matching solver.
-    /// Operates in O(N^3) time on an M x K weight matrix.
+    /// Operates in O(N^3) time on an M x K weight matrix with optional allowed-edge gating.
     /// </summary>
     public static class HungarianSolver
     {
-        public static int[] SolveMaxWeight(double[,] weights)
+        public static int[] SolveMaxWeight(double[,] weights) => SolveMaxWeight(weights, null);
+
+        public static int[] SolveMaxWeight(double[,] weights, bool[,]? allowed)
         {
             int m = weights.GetLength(0);
             int k = weights.GetLength(1);
@@ -25,29 +27,37 @@ namespace WinStasis.Matching
                 return emptyAssignments;
             }
 
-            int n = Math.Max(m, k);
+            if (allowed != null && (allowed.GetLength(0) != m || allowed.GetLength(1) != k))
+            {
+                throw new ArgumentException("Allowed mask dimensions must match weight matrix dimensions.", nameof(allowed));
+            }
 
+            int n = Math.Max(m, k);
+            double[,] effective = new double[n, n];
             double maxWeight = 0.0;
+
             for (int i = 0; i < m; i++)
             {
                 for (int j = 0; j < k; j++)
                 {
-                    if (weights[i, j] > maxWeight)
+                    bool isAllowed = allowed == null || allowed[i, j];
+                    double w = isAllowed ? Math.Max(1e-6, weights[i, j]) : 0.0;
+                    effective[i, j] = w;
+                    if (w > maxWeight)
                     {
-                        maxWeight = weights[i, j];
+                        maxWeight = w;
                     }
                 }
             }
 
             // Construct 1-indexed square cost matrix of size (N+1) x (N+1).
-            // Dummy entries receive weight -1.0 so real edges (weight >= 0.0) are strictly preferred.
+            // Dummy and disallowed entries carry weight 0.0 while allowed real edges carry >= 1e-6.
             double[,] cost = new double[n + 1, n + 1];
             for (int i = 0; i < n; i++)
             {
                 for (int j = 0; j < n; j++)
                 {
-                    double w = (i < m && j < k) ? weights[i, j] : -1.0;
-                    cost[i + 1, j + 1] = maxWeight - w;
+                    cost[i + 1, j + 1] = maxWeight - effective[i, j];
                 }
             }
 
@@ -126,11 +136,10 @@ namespace WinStasis.Matching
             for (int i = 0; i < m; i++)
             {
                 int col = matchCol[i + 1] - 1;
-                result[i] = (col >= 0 && col < k) ? col : -1;
+                result[i] = (col >= 0 && col < k && (allowed == null || allowed[i, col])) ? col : -1;
             }
 
             return result;
         }
     }
 }
-

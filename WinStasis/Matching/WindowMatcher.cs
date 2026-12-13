@@ -1,22 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using WinStasis.Geometry;
 using WinStasis.Interfaces;
 using WinStasis.Models;
 
 namespace WinStasis.Matching
 {
-    public sealed class WindowMatchResult
-    {
-        public Dictionary<int, long> Assignments { get; } = new(); // TargetId -> hWnd
-        public Dictionary<int, string> MatchReasons { get; } = new(); // TargetId -> Telemetry string
-    }
-
     /// <summary>
-    /// Two-Stage Multi-Signal Bipartite Window Matching Pipeline (ADR-0013).
+    /// Two-Stage Multi-Signal Bipartite Window Matching Pipeline (ADR-0013, ADR-0015).
     /// Stage 1: Verified Intra-Session Fast-Path (Kernel Token, HWND fallback, unambiguous exact title).
-    /// Stage 2: Per-Process Cohort Bipartite Matching (Kuhn-Munkres global optimization).
+    /// Stage 2: Per-Process Cohort Bipartite Matching with multi-instance confidence cutoff.
     /// </summary>
     public sealed class WindowMatcher
     {
@@ -28,119 +21,140 @@ namespace WinStasis.Matching
             _env = env;
         }
 
-        public WindowMatchResult Match(IReadOnlyList<WindowRecord> windowsToRestore)
+        public WindowMatchResult Match(
+            IReadOnlyList<WindowRecord> windowsToRestore,
+            DesktopSnapshot snapshot,
+            MatchOptions? options = null)
         {
+            options ??= new MatchOptions();
             var result = new WindowMatchResult();
             if (windowsToRestore == null || windowsToRestore.Count == 0)
             {
                 return result;
             }
 
-            // Candidate Qualification (ADR-0010, ADR-0011)
-            var unallocatedCandidates = new List<long>();
-            foreach (long hwnd in _env.GetVisibleWindows())
-            {
-                if (_env.IsWindowAlive(hwnd) &&
-                    _env.IsWindowVisible(hwnd) &&
-                    _env.IsAppWindow(hwnd) &&
-                    !string.IsNullOrWhiteSpace(_env.GetWindowTitle(hwnd)))
-                {
-                    if (!unallocatedCandidates.Contains(hwnd))
-                    {
-                        unallocatedCandidates.Add(hwnd);
-                    }
-                }
-            }
+            var unallocatedCandidates = snapshot.Windows
+                .Where(w => !string.IsNullOrWhiteSpace(w.Title))
+                .GroupBy(w => w.Hwnd)
+                .Select(g => g.First())
+                .ToList();
 
             var unallocatedRecords = new List<WindowRecord>(windowsToRestore);
+
+            // Pre-Stage-1 cohort cardinality per ProcessName (determines multi-instance policy).
+            var totalSavedByProc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var rec in windowsToRestore)
+            {
+                totalSavedByProc[rec.ProcessName] = totalSavedByProc.GetValueOrDefault(rec.ProcessName, 0) + 1;
+            }
+
+            var totalLiveByProc = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var cand in unallocatedCandidates)
+            {
+                totalLiveByProc[cand.ProcessName] = totalLiveByProc.GetValueOrDefault(cand.ProcessName, 0) + 1;
+            }
+
+            bool IsMultiInstance(string procName) =>
+                totalSavedByProc.GetValueOrDefault(procName, 0) > 1 ||
+                totalLiveByProc.GetValueOrDefault(procName, 0) > 1;
 
             // =====================================================================
             // STAGE 1: VERIFIED INTRA-SESSION FAST-PATH
             // =====================================================================
 
-            // 1. Kernel Token Match
-            foreach (var win in unallocatedRecords.ToList())
+            if (!options.IgnoreTokens)
             {
-                if (win.InstanceToken == 0)
+                // 1. Kernel Token Match
+                foreach (var win in unallocatedRecords.ToList())
                 {
-                    continue;
-                }
-
-                long matchedHwnd = 0;
-                foreach (long hWnd in unallocatedCandidates)
-                {
-                    if (_env.GetWindowProcessName(hWnd).Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase))
+                    if (win.InstanceToken == 0)
                     {
-                        if (_env.GetWindowInstanceToken(hWnd) == win.InstanceToken)
-                        {
-                            matchedHwnd = hWnd;
-                            break;
-                        }
+                        continue;
+                    }
+
+                    LiveWindow? matched = unallocatedCandidates.FirstOrDefault(cand =>
+                        cand.ProcessName.Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase) &&
+                        cand.InstanceToken == win.InstanceToken);
+
+                    if (matched != null)
+                    {
+                        result.Decisions[win.TargetId] = new MatchDecision(
+                            win.TargetId,
+                            matched.Hwnd,
+                            MatchTier.VerifiedToken,
+                            MatchConfidence.High,
+                            1_000_000.0,
+                            "Pass 1 (Verified Kernel Token)",
+                            ShouldStampToken: true);
+                        unallocatedCandidates.Remove(matched);
+                        unallocatedRecords.Remove(win);
                     }
                 }
 
-                if (matchedHwnd != 0)
+                // 2. Legacy Fast-Path HWND Fallback (Token == 0)
+                foreach (var win in unallocatedRecords.ToList())
                 {
-                    result.Assignments[win.TargetId] = matchedHwnd;
-                    result.MatchReasons[win.TargetId] = "Pass 1 (Verified Kernel Token)";
-                    unallocatedCandidates.Remove(matchedHwnd);
-                    unallocatedRecords.Remove(win);
-                }
-            }
-
-            // 2. Legacy Fast-Path HWND Fallback (Token == 0)
-            foreach (var win in unallocatedRecords.ToList())
-            {
-                if (win.InstanceToken != 0 || win.Hwnd == 0)
-                {
-                    continue;
-                }
-
-                if (unallocatedCandidates.Contains(win.Hwnd))
-                {
-                    string liveProc = _env.GetWindowProcessName(win.Hwnd);
-                    if (liveProc.Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase))
+                    if (win.InstanceToken != 0 || win.Hwnd == 0)
                     {
-                        string liveTitle = _env.GetWindowTitle(win.Hwnd);
-                        bool exactTitle = liveTitle == win.WindowTitle;
+                        continue;
+                    }
+
+                    LiveWindow? candidate = unallocatedCandidates.FirstOrDefault(c => c.Hwnd == win.Hwnd);
+                    if (candidate != null && candidate.ProcessName.Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool exactTitle = candidate.Title == win.WindowTitle;
                         bool stolen = !exactTitle && unallocatedRecords.Any(other =>
                             other != win &&
                             other.ProcessName.Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase) &&
-                            other.WindowTitle == liveTitle);
+                            other.WindowTitle == candidate.Title);
 
                         if (exactTitle || !stolen)
                         {
-                            result.Assignments[win.TargetId] = win.Hwnd;
-                            result.MatchReasons[win.TargetId] = "Pass 1 (Fast-Path HWND)";
-                            unallocatedCandidates.Remove(win.Hwnd);
+                            result.Decisions[win.TargetId] = new MatchDecision(
+                                win.TargetId,
+                                candidate.Hwnd,
+                                MatchTier.LegacyHwnd,
+                                MatchConfidence.High,
+                                500_000.0,
+                                "Pass 1 (Fast-Path HWND)",
+                                ShouldStampToken: true);
+                            unallocatedCandidates.Remove(candidate);
                             unallocatedRecords.Remove(win);
                         }
                     }
                 }
             }
 
-            // 3. Exact Process + Title Match (Unambiguous)
+            // 3. Exact Process + Title Match (Unambiguous on both saved and live sides)
             foreach (var win in unallocatedRecords.ToList())
             {
-                bool hasAmbiguousRecord = unallocatedRecords.Any(other =>
-                    other != win &&
+                int savedExactCount = unallocatedRecords.Count(other =>
                     other.ProcessName.Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase) &&
-                    other.WindowTitle == win.WindowTitle &&
-                    (other.X != win.X || other.Y != win.Y || other.Width != win.Width || other.Height != win.Height || other.ShowCmd != win.ShowCmd));
+                    other.WindowTitle == win.WindowTitle);
 
-                if (hasAmbiguousRecord)
+                int liveExactCount = unallocatedCandidates.Count(cand =>
+                    cand.ProcessName.Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase) &&
+                    cand.Title == win.WindowTitle);
+
+                if (savedExactCount != 1 || liveExactCount != 1)
                 {
                     continue;
                 }
 
-                long matchingCandidate = unallocatedCandidates.FirstOrDefault(hWnd =>
-                    _env.GetWindowProcessName(hWnd).Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase) &&
-                    _env.GetWindowTitle(hWnd) == win.WindowTitle);
+                LiveWindow? matchingCandidate = unallocatedCandidates.FirstOrDefault(cand =>
+                    cand.ProcessName.Equals(win.ProcessName, StringComparison.OrdinalIgnoreCase) &&
+                    cand.Title == win.WindowTitle);
 
-                if (matchingCandidate != 0)
+                if (matchingCandidate != null)
                 {
-                    result.Assignments[win.TargetId] = matchingCandidate;
-                    result.MatchReasons[win.TargetId] = "Pass 1 (Exact Process + Title)";
+                    result.Decisions[win.TargetId] = new MatchDecision(
+                        win.TargetId,
+                        matchingCandidate.Hwnd,
+                        MatchTier.ExactTitle,
+                        MatchConfidence.High,
+                        100_000.0,
+                        "Pass 1 (Exact Process + Title)",
+                        ShouldStampToken: true);
                     unallocatedCandidates.Remove(matchingCandidate);
                     unallocatedRecords.Remove(win);
                 }
@@ -162,55 +176,64 @@ namespace WinStasis.Matching
 
                 var cohortRecords = cohort.ToList();
                 var cohortCandidates = unallocatedCandidates
-                    .Where(hWnd => _env.GetWindowProcessName(hWnd).Equals(procName, StringComparison.OrdinalIgnoreCase))
+                    .Where(c => c.ProcessName.Equals(procName, StringComparison.OrdinalIgnoreCase))
                     .ToList();
 
                 int m = cohortRecords.Count;
                 int k = cohortCandidates.Count;
-
                 if (m == 0 || k == 0)
                 {
                     continue;
                 }
 
-                // 1. Lazy Tab Fetch
-                bool fetchTabs = (m > 1 && k > 1);
+                bool isMultiInstance = IsMultiInstance(procName);
 
-                // 2. Comparable Live Geometry Extraction (ADR-0012, ADR-0014)
-                var liveCandidates = new List<LiveCandidate>(k);
-                foreach (long hWnd in cohortCandidates)
+                // 1. Lazy Tab Fetch (ADR-0013: multi-instance cohorts only)
+                IReadOnlyDictionary<long, string[]>? fetchedTabs = null;
+                if (isMultiInstance)
                 {
-                    WindowPlacement placement = _env.GetWindowPlacement(hWnd);
-                    int showCmd = placement.ShowCmd;
-                    WindowRect bounds = WindowGeometryExtractor.ExtractContextualBounds(_env, hWnd, placement);
+                    var hwndsNeedingTabs = cohortCandidates
+                        .Where(c => c.Tabs == null || c.Tabs.Length == 0)
+                        .Select(c => c.Hwnd)
+                        .ToList();
 
-                    Guid desktopId = _env.GetWindowDesktopId(hWnd);
-                    string title = _env.GetWindowTitle(hWnd);
-                    string[] tabs = fetchTabs ? _env.GetWindowTabs(hWnd) : Array.Empty<string>();
-
-                    liveCandidates.Add(new LiveCandidate(hWnd, title, placement, showCmd, bounds, desktopId, tabs));
+                    if (hwndsNeedingTabs.Count > 0)
+                    {
+                        fetchedTabs = _env.ReadWindowTabs(hwndsNeedingTabs);
+                    }
                 }
 
-                // 3. Cohort Caption Decomposition (Delimiter & Boilerplate IDF)
+                var liveCandidates = new List<LiveCandidate>(k);
+                foreach (var cand in cohortCandidates)
+                {
+                    string[] tabs = cand.Tabs is { Length: > 0 }
+                        ? cand.Tabs
+                        : (fetchedTabs != null && fetchedTabs.TryGetValue(cand.Hwnd, out var lazyTabs)
+                            ? lazyTabs
+                            : Array.Empty<string>());
+
+                    liveCandidates.Add(new LiveCandidate(cand, tabs));
+                }
+
+                // 2. Cohort Caption Decomposition (Delimiter & Boilerplate IDF)
                 var savedCandidates = cohortRecords.Select(r => new SavedCandidate(r)).ToList();
 
-                // Split segments
                 var savedSplitSegs = savedCandidates.Select(s =>
                     s.Record.WindowTitle.Split(Delimiters, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 ).ToList();
 
                 var liveSplitSegs = liveCandidates.Select(l =>
-                    l.Title.Split(Delimiters, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    l.Live.Title.Split(Delimiters, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 ).ToList();
 
-                // Identify boilerplate: segment equals ProcessName / procBase, or appears in all M saved records (when M > 1)
-                var boilerplateSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                boilerplateSet.Add(procName);
-                boilerplateSet.Add(procBase);
+                var boilerplateSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    procName,
+                    procBase
+                };
 
                 if (m > 1)
                 {
-                    // Find all segments present across all saved records
                     var commonToAllSaved = new HashSet<string>(savedSplitSegs[0], StringComparer.OrdinalIgnoreCase);
                     for (int i = 1; i < m; i++)
                     {
@@ -223,12 +246,12 @@ namespace WinStasis.Matching
                     }
                 }
 
-                // Populate non-boilerplate segments
                 for (int i = 0; i < m; i++)
                 {
                     foreach (string seg in savedSplitSegs[i])
                     {
-                        if (!boilerplateSet.Contains(seg) && !savedCandidates[i].NonBoilerplateSegments.Contains(seg, StringComparer.OrdinalIgnoreCase))
+                        if (!boilerplateSet.Contains(seg) &&
+                            !savedCandidates[i].NonBoilerplateSegments.Contains(seg, StringComparer.OrdinalIgnoreCase))
                         {
                             savedCandidates[i].NonBoilerplateSegments.Add(seg);
                         }
@@ -239,14 +262,14 @@ namespace WinStasis.Matching
                 {
                     foreach (string seg in liveSplitSegs[j])
                     {
-                        if (!boilerplateSet.Contains(seg) && !liveCandidates[j].NonBoilerplateSegments.Contains(seg, StringComparer.OrdinalIgnoreCase))
+                        if (!boilerplateSet.Contains(seg) &&
+                            !liveCandidates[j].NonBoilerplateSegments.Contains(seg, StringComparer.OrdinalIgnoreCase))
                         {
                             liveCandidates[j].NonBoilerplateSegments.Add(seg);
                         }
                     }
                 }
 
-                // Segment cohort frequencies for workspace anchor detection
                 var savedSegCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 foreach (var sc in savedCandidates)
                 {
@@ -265,23 +288,23 @@ namespace WinStasis.Matching
                     }
                 }
 
-                // Effective Tab Sets
+                // Effective Tab Sets (tracking actual UIA tabs separately from caption segments)
                 for (int i = 0; i < m; i++)
                 {
                     var sc = savedCandidates[i];
-                    if (sc.Record.Tabs != null && sc.Record.Tabs.Length > 0)
+                    if (sc.Record.Tabs != null)
                     {
                         foreach (string tab in sc.Record.Tabs)
                         {
                             string norm = NormalizeTab(tab, procName, procBase);
                             if (!string.IsNullOrEmpty(norm))
                             {
+                                sc.NormalizedTabs.Add(norm);
                                 sc.EffectiveTabs.Add(norm);
                             }
                         }
                     }
 
-                    // Include non-boilerplate segments of WindowTitle so legacy profiles match against live background tabs
                     foreach (string seg in sc.NonBoilerplateSegments)
                     {
                         sc.EffectiveTabs.Add(seg);
@@ -291,42 +314,39 @@ namespace WinStasis.Matching
                 for (int j = 0; j < k; j++)
                 {
                     var lc = liveCandidates[j];
-                    if (lc.Tabs != null && lc.Tabs.Length > 0)
+                    foreach (string tab in lc.Tabs)
                     {
-                        foreach (string tab in lc.Tabs)
+                        string norm = NormalizeTab(tab, procName, procBase);
+                        if (!string.IsNullOrEmpty(norm))
                         {
-                            string norm = NormalizeTab(tab, procName, procBase);
-                            if (!string.IsNullOrEmpty(norm))
-                            {
-                                lc.EffectiveTabs.Add(norm);
-                            }
+                            lc.NormalizedTabs.Add(norm);
+                            lc.EffectiveTabs.Add(norm);
                         }
                     }
 
-                    // Include non-boilerplate segments of live title
                     foreach (string seg in lc.NonBoilerplateSegments)
                     {
                         lc.EffectiveTabs.Add(seg);
                     }
                 }
 
-                // 4. Score Matrix Construction S[i, j]
+                // 3. Score Matrix & Allowed Mask Construction
                 double[,] scores = new double[m, k];
-                string[,] reasonMatrix = new string[m, k];
+                bool[,] allowed = new bool[m, k];
+                var candidateDecisions = new (MatchTier Tier, MatchConfidence Confidence, string Reason)[m, k];
 
                 for (int i = 0; i < m; i++)
                 {
                     var r = savedCandidates[i];
 
-                    // Precompute geometry scores across candidates for row i to evaluate variance
                     double[] geomScores = new double[k];
                     for (int j = 0; j < k; j++)
                     {
-                        var w = liveCandidates[j];
-                        double showCmd = (r.Record.ShowCmd == w.ShowCmd) ? 10.0 : 0.0;
-                        double sizeDiff = Math.Abs(r.Record.Width - w.Bounds.Width) + Math.Abs(r.Record.Height - w.Bounds.Height);
+                        var w = liveCandidates[j].Live;
+                        double showCmd = (r.Record.ShowCmd == w.Placement.ShowCmd) ? 10.0 : 0.0;
+                        double sizeDiff = Math.Abs(r.Record.Width - w.ContextualBounds.Width) + Math.Abs(r.Record.Height - w.ContextualBounds.Height);
                         double sizeSim = Math.Max(0.0, 1.0 - sizeDiff / 1000.0) * 25.0;
-                        double posDiff = Math.Abs(r.Record.X - w.Bounds.Left) + Math.Abs(r.Record.Y - w.Bounds.Top);
+                        double posDiff = Math.Abs(r.Record.X - w.ContextualBounds.Left) + Math.Abs(r.Record.Y - w.ContextualBounds.Top);
                         double posSim = Math.Max(0.0, 1.0 - posDiff / 2000.0) * 15.0;
                         geomScores[j] = showCmd + sizeSim + posSim;
                     }
@@ -346,12 +366,11 @@ namespace WinStasis.Matching
                         var w = liveCandidates[j];
 
                         // Tier 1: Exact Caption Match (+100000.0)
-                        double titleScore = string.Equals(r.Record.WindowTitle, w.Title, StringComparison.Ordinal)
+                        double titleScore = string.Equals(r.Record.WindowTitle, w.Live.Title, StringComparison.Ordinal)
                             ? 100000.0
                             : 0.0;
 
-                        // Tier 2: Unique Cohort Workspace Anchor (+10000.0)
-                        // Tier 3: Caption Overlap (0.0 to +500.0)
+                        // Tier 2: Unique Cohort Workspace Anchor (+10000.0) / Caption Overlap (0..500.0)
                         double anchorScore = 0.0;
                         bool isUniqueAnchor = false;
 
@@ -386,18 +405,22 @@ namespace WinStasis.Matching
                             }
                         }
 
-                        // Tier 3: Background Tab Overlap (0.0 to +1000.0)
+                        // Tier 3: Background Tab Overlap (0..1000.0), gated on actual UIA tab presence
                         double tabScore = 0.0;
-                        if (r.EffectiveTabs.Count > 0 && w.EffectiveTabs.Count > 0)
+                        if ((r.NormalizedTabs.Count > 0 || w.NormalizedTabs.Count > 0) &&
+                            r.EffectiveTabs.Count > 0 && w.EffectiveTabs.Count > 0)
                         {
-                            int commonTabs = r.EffectiveTabs
+                            var commonEffective = r.EffectiveTabs
                                 .Intersect(w.EffectiveTabs, StringComparer.OrdinalIgnoreCase)
-                                .Count();
+                                .ToList();
 
-                            if (commonTabs > 0)
+                            bool hasRealTabIntersection = commonEffective.Any(t =>
+                                r.NormalizedTabs.Contains(t) || w.NormalizedTabs.Contains(t));
+
+                            if (commonEffective.Count > 0 && hasRealTabIntersection)
                             {
-                                double overlap = (double)commonTabs / Math.Min(r.EffectiveTabs.Count, w.EffectiveTabs.Count);
-                                double jaccardTabs = (double)commonTabs / r.EffectiveTabs
+                                double overlap = (double)commonEffective.Count / Math.Min(r.EffectiveTabs.Count, w.EffectiveTabs.Count);
+                                double jaccardTabs = (double)commonEffective.Count / r.EffectiveTabs
                                     .Union(w.EffectiveTabs, StringComparer.OrdinalIgnoreCase)
                                     .Count();
 
@@ -406,65 +429,100 @@ namespace WinStasis.Matching
                         }
 
                         // Tier 4: Virtual Desktop Residence (+200.0)
-                        double desktopScore = (r.Record.DesktopId != Guid.Empty && r.Record.DesktopId == w.DesktopId) ? 200.0 : 0.0;
+                        double desktopScore = (r.Record.DesktopId != Guid.Empty && r.Record.DesktopId == w.Live.DesktopId)
+                            ? 200.0
+                            : 0.0;
 
-                        // Tier 5: Contextual Geometry Similarity (0.0 to +50.0)
+                        // Tier 5: Contextual Geometry Similarity (0..50.0)
                         double geomScore = geomScores[j];
 
-                        // Tier 6: Relative Z-Order Alignment (0.0 to +5.0)
+                        // Tier 6: Relative Z-Order Alignment (0..5.0)
                         double orderSim = 5.0 * (1.0 - Math.Abs((double)i / Math.Max(1, m) - (double)j / Math.Max(1, k)));
 
                         double totalScore = titleScore + anchorScore + tabScore + desktopScore + geomScore + orderSim;
                         scores[i, j] = Math.Max(0.0, totalScore);
 
-                        // Dominant reason assignment (ADR-0013)
+                        bool hasIdentityOrDesktopSignal =
+                            titleScore > 0.0 ||
+                            anchorScore > 0.0 ||
+                            tabScore > 0.0 ||
+                            desktopScore > 0.0;
+
+                        allowed[i, j] = !isMultiInstance || options.BestEffort || hasIdentityOrDesktopSignal;
+
                         if (titleScore >= 100000.0)
                         {
-                            reasonMatrix[i, j] = "Pass 2 (Bipartite: Exact Title)";
+                            candidateDecisions[i, j] = (MatchTier.ExactTitle, MatchConfidence.High, "Pass 2 (Bipartite: Exact Title)");
                         }
                         else if (isUniqueAnchor)
                         {
-                            reasonMatrix[i, j] = "Pass 2 (Bipartite: Workspace Anchor)";
+                            candidateDecisions[i, j] = (MatchTier.WorkspaceAnchor, MatchConfidence.High, "Pass 2 (Bipartite: Workspace Anchor)");
                         }
                         else if (tabScore > 0.0 && tabScore >= anchorScore)
                         {
-                            reasonMatrix[i, j] = "Pass 2 (Bipartite: Tab Overlap)";
+                            candidateDecisions[i, j] = (MatchTier.TabOverlap, MatchConfidence.High, "Pass 2 (Bipartite: Tab Overlap)");
                         }
                         else if (anchorScore > 0.0)
                         {
-                            reasonMatrix[i, j] = "Pass 2 (Bipartite: Caption Overlap)";
+                            candidateDecisions[i, j] = (MatchTier.CaptionOverlap, MatchConfidence.Medium, "Pass 2 (Bipartite: Caption Overlap)");
                         }
                         else if (desktopScore > 0.0)
                         {
-                            reasonMatrix[i, j] = "Pass 2 (Bipartite: Desktop Affinity)";
+                            candidateDecisions[i, j] = (MatchTier.DesktopAffinity, MatchConfidence.Medium, "Pass 2 (Bipartite: Desktop Affinity)");
+                        }
+                        else if (!isMultiInstance)
+                        {
+                            candidateDecisions[i, j] = (MatchTier.SingleInstanceFallback, MatchConfidence.High, "Pass 2 (Bipartite: Single-Instance Fallback)");
+                        }
+                        else if (geomScore > 0.0 && geomDistinguishes)
+                        {
+                            candidateDecisions[i, j] = (MatchTier.Geometry, MatchConfidence.Low, "Pass 2 (Bipartite: Geometry)");
                         }
                         else
                         {
-                            if (geomScore > 0.0 && geomDistinguishes)
-                            {
-                                reasonMatrix[i, j] = "Pass 2 (Bipartite: Geometry)";
-                            }
-                            else
-                            {
-                                reasonMatrix[i, j] = "Pass 2 (Bipartite: Order Fallback)";
-                            }
+                            candidateDecisions[i, j] = (MatchTier.OrderFallback, MatchConfidence.Low, "Pass 2 (Bipartite: Order Fallback)");
                         }
                     }
                 }
 
-                // 5. Solve via Kuhn-Munkres
-                int[] assignments = HungarianSolver.SolveMaxWeight(scores);
+                // 4. Solve via Kuhn-Munkres with multi-instance gating
+                int[] assignments = HungarianSolver.SolveMaxWeight(scores, allowed);
 
                 for (int i = 0; i < m; i++)
                 {
                     int col = assignments[i];
                     if (col >= 0 && col < k)
                     {
-                        var matchedCandidate = liveCandidates[col];
-                        result.Assignments[savedCandidates[i].Record.TargetId] = matchedCandidate.Hwnd;
-                        result.MatchReasons[savedCandidates[i].Record.TargetId] = reasonMatrix[i, col];
-                        unallocatedCandidates.Remove(matchedCandidate.Hwnd);
+                        var matched = liveCandidates[col].Live;
+                        var (tier, confidence, reason) = candidateDecisions[i, col];
+                        int targetId = savedCandidates[i].Record.TargetId;
+
+                        result.Decisions[targetId] = new MatchDecision(
+                            targetId,
+                            matched.Hwnd,
+                            tier,
+                            confidence,
+                            scores[i, col],
+                            reason,
+                            ShouldStampToken: confidence == MatchConfidence.High);
+
+                        unallocatedCandidates.Remove(matched);
                     }
+                }
+            }
+
+            foreach (var rec in windowsToRestore)
+            {
+                if (!result.Decisions.ContainsKey(rec.TargetId))
+                {
+                    result.Decisions[rec.TargetId] = new MatchDecision(
+                        rec.TargetId,
+                        null,
+                        MatchTier.Unmatched,
+                        MatchConfidence.None,
+                        0.0,
+                        "Not Found",
+                        ShouldStampToken: false);
                 }
             }
 
@@ -493,24 +551,15 @@ namespace WinStasis.Matching
 
         private sealed class LiveCandidate
         {
-            public long Hwnd { get; }
-            public string Title { get; }
-            public WindowPlacement Placement { get; }
-            public int ShowCmd { get; }
-            public WindowRect Bounds { get; }
-            public Guid DesktopId { get; }
+            public LiveWindow Live { get; }
             public string[] Tabs { get; }
             public List<string> NonBoilerplateSegments { get; } = new();
+            public HashSet<string> NormalizedTabs { get; } = new(StringComparer.OrdinalIgnoreCase);
             public HashSet<string> EffectiveTabs { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-            public LiveCandidate(long hwnd, string title, WindowPlacement placement, int showCmd, WindowRect bounds, Guid desktopId, string[] tabs)
+            public LiveCandidate(LiveWindow live, string[] tabs)
             {
-                Hwnd = hwnd;
-                Title = title;
-                Placement = placement;
-                ShowCmd = showCmd;
-                Bounds = bounds;
-                DesktopId = desktopId;
+                Live = live;
                 Tabs = tabs;
             }
         }
@@ -519,6 +568,7 @@ namespace WinStasis.Matching
         {
             public WindowRecord Record { get; }
             public List<string> NonBoilerplateSegments { get; } = new();
+            public HashSet<string> NormalizedTabs { get; } = new(StringComparer.OrdinalIgnoreCase);
             public HashSet<string> EffectiveTabs { get; } = new(StringComparer.OrdinalIgnoreCase);
 
             public SavedCandidate(WindowRecord record)
@@ -528,4 +578,3 @@ namespace WinStasis.Matching
         }
     }
 }
-

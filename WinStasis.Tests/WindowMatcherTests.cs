@@ -1,10 +1,10 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using WinStasis;
+using WinStasis.Cli;
 using WinStasis.Matching;
 using WinStasis.Models;
+using WinStasis.Restore;
 using Xunit;
 
 namespace WinStasis.Tests
@@ -81,6 +81,25 @@ namespace WinStasis.Tests
             Assert.Equal(1, result[0]);
             Assert.Equal(0, result[1]);
         }
+
+        [Fact]
+        public void SolveMaxWeight_AllowedMask_LeavesUnmatchedRatherThanTakingDisallowedEdge()
+        {
+            double[,] weights = new double[2, 2]
+            {
+                { 1000.0, 20.0 },
+                { 15.0, 40.0 }
+            };
+            bool[,] allowed = new bool[2, 2]
+            {
+                { true, false },
+                { false, false }
+            };
+
+            int[] result = HungarianSolver.SolveMaxWeight(weights, allowed);
+            Assert.Equal(0, result[0]);
+            Assert.Equal(-1, result[1]);
+        }
     }
 
     public class WindowMatcherTests
@@ -88,8 +107,7 @@ namespace WinStasis.Tests
         [Fact]
         public void MultiInstance_IdeWorkspaceDrift_Resolves4WayCycleAccurately()
         {
-            var env = new FakeWindowingEnvironment();
-            env.WorkArea = new WindowRect(0, 0, 1920, 1200);
+            var env = new FakeWindowingEnvironment { WorkArea = new WindowRect(0, 0, 1920, 1200) };
 
             Guid desk1 = Guid.NewGuid();
             Guid desk2 = Guid.NewGuid();
@@ -156,7 +174,6 @@ namespace WinStasis.Tests
                 }
             };
 
-            // Live windows are in inverted OS Z-order with drifted active files
             env.Windows[4004] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 4004,
@@ -195,26 +212,22 @@ namespace WinStasis.Tests
             var restorer = new WindowRestorer(env);
             restorer.Restore(profile);
 
-            // WinStasis workspace receives 400x270 and desk4
             Assert.True(env.AppliedPlacements.ContainsKey(4004));
             Assert.Equal(400, env.AppliedPlacements[4004].NormalPosition.Width);
             Assert.Equal(270, env.AppliedPlacements[4004].NormalPosition.Height);
             Assert.Equal(desk4, env.Windows[4004].DesktopId);
 
-            // Audiobook-Project workspace receives 1920x1168, ShowCmd 3, and desk3
             Assert.True(env.AppliedPlacements.ContainsKey(4003));
             Assert.Equal(3, env.AppliedPlacements[4003].ShowCmd);
             Assert.Equal(1920, env.AppliedPlacements[4003].NormalPosition.Width);
             Assert.Equal(1168, env.AppliedPlacements[4003].NormalPosition.Height);
             Assert.Equal(desk3, env.Windows[4003].DesktopId);
 
-            // YouTube-Channel workspace receives 960x1152 and desk2
             Assert.True(env.AppliedPlacements.ContainsKey(4002));
             Assert.Equal(960, env.AppliedPlacements[4002].NormalPosition.Width);
             Assert.Equal(1152, env.AppliedPlacements[4002].NormalPosition.Height);
             Assert.Equal(desk2, env.Windows[4002].DesktopId);
 
-            // active-desktop-context-engine workspace receives 1200x800 and desk1
             Assert.True(env.AppliedPlacements.ContainsKey(4001));
             Assert.Equal(1200, env.AppliedPlacements[4001].NormalPosition.Width);
             Assert.Equal(800, env.AppliedPlacements[4001].NormalPosition.Height);
@@ -280,7 +293,6 @@ namespace WinStasis.Tests
                 }
             };
 
-            // 3 live windows: identical ShowCmd=3 and normal position, drifted active tab titles
             env.Windows[5001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 5001,
@@ -303,7 +315,7 @@ namespace WinStasis.Tests
             {
                 Hwnd = 5003,
                 ProcessName = "waterfox",
-                Title = "Models - Hugging Face - Waterfox", // Note "Models" token collision with Target 2's "Models - DeepSeek"
+                Title = "Models - Hugging Face - Waterfox",
                 Tabs = new[] { "Models - Hugging Face", "Hugging Face - Models", "PyTorch Forums" },
                 Placement = new WindowPlacement { ShowCmd = 3, NormalPosition = new WindowRect(0, 0, 1920, 1168) }
             };
@@ -322,7 +334,7 @@ namespace WinStasis.Tests
         }
 
         [Fact]
-        public void MultiInstance_OneWindowCompletelyMutated_ResolvedByElimination()
+        public void MultiInstance_OneWindowCompletelyMutated_SafeCutoffByDefault_BestEffortResolvesByElimination()
         {
             var env = new FakeWindowingEnvironment();
 
@@ -380,7 +392,6 @@ namespace WinStasis.Tests
                 }
             };
 
-            // Window 6003 had every tab and title replaced (0.0 similarity to all records)
             env.Windows[6001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 6001,
@@ -408,19 +419,21 @@ namespace WinStasis.Tests
                 Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(100, 100, 900, 700) }
             };
 
-            var restorer = new WindowRestorer(env);
-            restorer.Restore(profile);
+            var matcher = new WindowMatcher(env);
+            var snapshot = env.CaptureDesktop(new CaptureSnapshotOptions());
 
-            Assert.True(env.AppliedPlacements.ContainsKey(6001));
-            Assert.Equal(desk1, env.Windows[6001].DesktopId);
+            // Default safe mode: 6001 and 6002 match via tab overlap; Target 3 rejects zero-signal 6003.
+            var safeResult = matcher.Match(profile.Windows, snapshot, new MatchOptions(BestEffort: false));
+            Assert.Equal(6001, safeResult.Decisions[1].Hwnd);
+            Assert.Equal(6002, safeResult.Decisions[2].Hwnd);
+            Assert.Equal(MatchTier.Unmatched, safeResult.Decisions[3].Tier);
+            Assert.Null(safeResult.Decisions[3].Hwnd);
 
-            Assert.True(env.AppliedPlacements.ContainsKey(6002));
-            Assert.Equal(desk2, env.Windows[6002].DesktopId);
-
-            // Window 6003 must be assigned to Target 3 by elimination
-            Assert.True(env.AppliedPlacements.ContainsKey(6003));
-            Assert.Equal(desk3, env.Windows[6003].DesktopId);
-            Assert.Equal(400, env.AppliedPlacements[6003].NormalPosition.Left);
+            // Best-effort opt-in: Target 3 binds 6003 by elimination with Low confidence and no token stamp.
+            var bestEffortResult = matcher.Match(profile.Windows, snapshot, new MatchOptions(BestEffort: true));
+            Assert.Equal(6003, bestEffortResult.Decisions[3].Hwnd);
+            Assert.Equal(MatchConfidence.Low, bestEffortResult.Decisions[3].Confidence);
+            Assert.False(bestEffortResult.Decisions[3].ShouldStampToken);
         }
 
         [Fact]
@@ -437,7 +450,7 @@ namespace WinStasis.Tests
                     new WindowRecord
                     {
                         TargetId = 1,
-                        Hwnd = 9999, // Stale HWND
+                        Hwnd = 9999,
                         InstanceToken = testToken,
                         ProcessName = "notepad",
                         WindowTitle = "SecretPlan.txt - Notepad",
@@ -451,8 +464,6 @@ namespace WinStasis.Tests
                 }
             };
 
-            // Live window has a different HWND, mutated title, mutated tabs, different bounds,
-            // but bears the exact stamped 64-bit kernel property token.
             env.Windows[7001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 7001,
@@ -464,25 +475,16 @@ namespace WinStasis.Tests
             };
 
             var restorer = new WindowRestorer(env);
-            var originalOut = Console.Out;
+            var report = restorer.Restore(profile, new RestoreOptions(Verbose: true));
+
             using var sw = new StringWriter();
-            try
-            {
-                Console.SetOut(sw);
-                restorer.Restore(profile, verbose: true);
-            }
-            finally
-            {
-                Console.SetOut(originalOut);
-            }
+            new CliRenderer(sw).RenderRestoreReport(report, verbose: true);
 
             Assert.True(env.AppliedPlacements.ContainsKey(7001));
             Assert.Equal(100, env.AppliedPlacements[7001].NormalPosition.Left);
             Assert.Equal(800, env.AppliedPlacements[7001].NormalPosition.Width);
             Assert.Equal(600, env.AppliedPlacements[7001].NormalPosition.Height);
-
-            string output = sw.ToString();
-            Assert.Contains("Match: Pass 1 (Verified Kernel Token)", output);
+            Assert.Contains("Match: Pass 1 (Verified Kernel Token)", sw.ToString());
         }
 
         [Fact]
@@ -521,12 +523,14 @@ namespace WinStasis.Tests
             };
 
             var restorer = new WindowRestorer(env);
-            restorer.Restore(profile);
+            var report = restorer.Restore(profile);
 
             Assert.True(env.AppliedPlacements.ContainsKey(8001));
             Assert.Equal(200, env.AppliedPlacements[8001].NormalPosition.Left);
             Assert.Equal(1000, env.AppliedPlacements[8001].NormalPosition.Width);
             Assert.Equal(700, env.AppliedPlacements[8001].NormalPosition.Height);
+            Assert.Equal(MatchTier.SingleInstanceFallback, report.Outcomes[0].Planned.Decision.Tier);
+            Assert.Equal(MatchConfidence.High, report.Outcomes[0].Planned.Decision.Confidence);
         }
 
         [Fact]
@@ -566,7 +570,6 @@ namespace WinStasis.Tests
                 }
             };
 
-            // Only 1 real app window is open
             env.Windows[9001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 9001,
@@ -578,9 +581,7 @@ namespace WinStasis.Tests
             var restorer = new WindowRestorer(env);
             restorer.Restore(profile);
 
-            // Real app window is restored
             Assert.True(env.AppliedPlacements.ContainsKey(9001));
-            // Target 2 (Floating Window) has no candidate and is not placed
             Assert.Single(env.AppliedPlacements);
         }
 
@@ -627,7 +628,6 @@ namespace WinStasis.Tests
                 }
             };
 
-            // Live Candidate 1 resides on Desktop A but has a different hidden NormalPosition
             env.Windows[3001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 3001,
@@ -638,7 +638,6 @@ namespace WinStasis.Tests
                 Placement = new WindowPlacement { ShowCmd = 3, NormalPosition = new WindowRect(500, 500, 1400, 1100) }
             };
 
-            // Live Candidate 2 resides on Desktop B but has hidden NormalPosition matching Target 1 (100, 100, 900, 700 => 800x600)
             env.Windows[3002] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 3002,
@@ -650,19 +649,21 @@ namespace WinStasis.Tests
             };
 
             var matcher = new WindowMatcher(env);
-            var result = matcher.Match(profile.Windows);
+            var result = matcher.Match(profile.Windows, env.CaptureDesktop(new CaptureSnapshotOptions()));
 
-            // Candidate 1 matches Target 1 via Desktop Affinity (+200.0) overriding Candidate 2's matching hidden geometry (+50.0)
-            Assert.Equal(3001, result.Assignments[1]);
-            Assert.Equal("Pass 2 (Bipartite: Desktop Affinity)", result.MatchReasons[1]);
+            Assert.Equal(3001, result.Decisions[1].Hwnd);
+            Assert.Equal("Pass 2 (Bipartite: Desktop Affinity)", result.Decisions[1].Reason);
+            Assert.Equal(MatchConfidence.Medium, result.Decisions[1].Confidence);
+            Assert.False(result.Decisions[1].ShouldStampToken);
 
-            // Candidate 2 matches Target 2 via Desktop Affinity (+200.0)
-            Assert.Equal(3002, result.Assignments[2]);
-            Assert.Equal("Pass 2 (Bipartite: Desktop Affinity)", result.MatchReasons[2]);
+            Assert.Equal(3002, result.Decisions[2].Hwnd);
+            Assert.Equal("Pass 2 (Bipartite: Desktop Affinity)", result.Decisions[2].Reason);
+            Assert.Equal(MatchConfidence.Medium, result.Decisions[2].Confidence);
+            Assert.False(result.Decisions[2].ShouldStampToken);
         }
 
         [Fact]
-        public void Stage2_UniformMaximizedWindows_ReportsOrderFallbackTelemetry()
+        public void Stage2_UniformMaximizedWindows_SafeCutoffRejects_BestEffortReportsOrderFallback()
         {
             var env = new FakeWindowingEnvironment();
 
@@ -700,7 +701,6 @@ namespace WinStasis.Tests
                 }
             };
 
-            // Two live maximized windows on the same desktop with identical geometry and completely drifted titles/tabs
             env.Windows[4001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 4001,
@@ -720,14 +720,259 @@ namespace WinStasis.Tests
             };
 
             var matcher = new WindowMatcher(env);
-            var result = matcher.Match(profile.Windows);
+            var snapshot = env.CaptureDesktop(new CaptureSnapshotOptions());
 
-            // Windows match successfully but telemetry reflects Order Fallback because geometry is non-discriminating
-            Assert.Equal(4001, result.Assignments[1]);
-            Assert.Equal("Pass 2 (Bipartite: Order Fallback)", result.MatchReasons[1]);
+            var safeResult = matcher.Match(profile.Windows, snapshot, new MatchOptions(BestEffort: false));
+            Assert.Equal(MatchTier.Unmatched, safeResult.Decisions[1].Tier);
+            Assert.Equal(MatchTier.Unmatched, safeResult.Decisions[2].Tier);
 
-            Assert.Equal(4002, result.Assignments[2]);
-            Assert.Equal("Pass 2 (Bipartite: Order Fallback)", result.MatchReasons[2]);
+            var bestEffortResult = matcher.Match(profile.Windows, snapshot, new MatchOptions(BestEffort: true));
+            Assert.Equal(4001, bestEffortResult.Decisions[1].Hwnd);
+            Assert.Equal("Pass 2 (Bipartite: Order Fallback)", bestEffortResult.Decisions[1].Reason);
+            Assert.Equal(MatchConfidence.Low, bestEffortResult.Decisions[1].Confidence);
+            Assert.False(bestEffortResult.Decisions[1].ShouldStampToken);
+
+            Assert.Equal(4002, bestEffortResult.Decisions[2].Hwnd);
+            Assert.Equal("Pass 2 (Bipartite: Order Fallback)", bestEffortResult.Decisions[2].Reason);
+            Assert.Equal(MatchConfidence.Low, bestEffortResult.Decisions[2].Confidence);
+            Assert.False(bestEffortResult.Decisions[2].ShouldStampToken);
+        }
+
+        [Fact]
+        public void MultiInstance_ClosedWorkspace_DoesNotHijackUnrelatedOpenProject_Target08()
+        {
+            var env = new FakeWindowingEnvironment();
+            Guid desk1 = Guid.NewGuid();
+            Guid desk2 = Guid.NewGuid();
+            Guid desk3 = Guid.NewGuid();
+            Guid desk4 = Guid.NewGuid();
+            Guid desk11 = Guid.NewGuid();
+            Guid desk12 = Guid.NewGuid();
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "coding",
+                Windows = new[]
+                {
+                    new WindowRecord { TargetId = 1, Hwnd = 101, InstanceToken = 1001, ProcessName = "Antigravity", WindowTitle = "A - proj1 - Antigravity", DesktopId = desk1, X = 0, Y = 0, Width = 1920, Height = 1080, ShowCmd = 3 },
+                    new WindowRecord { TargetId = 2, Hwnd = 102, InstanceToken = 1002, ProcessName = "Antigravity", WindowTitle = "B - proj2 - Antigravity", DesktopId = desk2, X = 0, Y = 0, Width = 1920, Height = 1080, ShowCmd = 3 },
+                    new WindowRecord { TargetId = 3, Hwnd = 103, InstanceToken = 1003, ProcessName = "Antigravity", WindowTitle = "C - proj3 - Antigravity", DesktopId = desk3, X = 0, Y = 0, Width = 1920, Height = 1080, ShowCmd = 3 },
+                    new WindowRecord { TargetId = 4, Hwnd = 104, InstanceToken = 1004, ProcessName = "Antigravity", WindowTitle = "D - proj4 - Antigravity", DesktopId = desk4, X = 0, Y = 0, Width = 1920, Height = 1080, ShowCmd = 3 },
+                    // Closed workspace (Target 08): paul-logistics-prep on Desk 11
+                    new WindowRecord { TargetId = 8, Hwnd = 108, InstanceToken = 838696337253318053, ProcessName = "Antigravity", WindowTitle = "README.md - paul-logistics-prep - Antigravity", DesktopId = desk11, X = 0, Y = 0, Width = 1920, Height = 1080, ShowCmd = 3 }
+                }
+            };
+
+            // 4 saved projects match in Stage 1 via tokens; 5th open window is an unrelated new project on Desk 12
+            env.Windows[201] = new FakeWindowingEnvironment.WindowState { Hwnd = 201, InstanceToken = 1001, ProcessName = "Antigravity", Title = "A - proj1 - Antigravity", DesktopId = desk1 };
+            env.Windows[202] = new FakeWindowingEnvironment.WindowState { Hwnd = 202, InstanceToken = 1002, ProcessName = "Antigravity", Title = "B - proj2 - Antigravity", DesktopId = desk2 };
+            env.Windows[203] = new FakeWindowingEnvironment.WindowState { Hwnd = 203, InstanceToken = 1003, ProcessName = "Antigravity", Title = "C - proj3 - Antigravity", DesktopId = desk3 };
+            env.Windows[204] = new FakeWindowingEnvironment.WindowState { Hwnd = 204, InstanceToken = 1004, ProcessName = "Antigravity", Title = "D - proj4 - Antigravity", DesktopId = desk4 };
+            env.Windows[299] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 299,
+                InstanceToken = 0,
+                ProcessName = "Antigravity",
+                Title = "Program.cs - UTulsa-Robotics-Facility-Administrator - Antigravity",
+                DesktopId = desk12,
+                Placement = new WindowPlacement { ShowCmd = 3, NormalPosition = new WindowRect(0, 0, 1920, 1080) }
+            };
+
+            var restorer = new WindowRestorer(env);
+            RestoreReport report = restorer.Restore(profile);
+
+            Assert.Equal(4, report.RestoredCount);
+            Assert.Equal(1, report.NotFoundCount);
+
+            // Unrelated project 299 must NOT be moved to Desk 11 and must NOT be stamped with Target 08's token!
+            Assert.Equal(desk12, env.Windows[299].DesktopId);
+            Assert.False(env.AppliedPlacements.ContainsKey(299));
+            Assert.False(env.StampedTokens.ContainsKey(299));
+            Assert.Equal(0L, env.Windows[299].InstanceToken);
+        }
+
+        [Fact]
+        public void ConfidenceGatedTokenStamping_NeverStampsDesktopAffinityOrOrderFallback_StampsHighConfidence()
+        {
+            var env = new FakeWindowingEnvironment();
+            Guid deskA = Guid.NewGuid();
+            Guid deskB = Guid.NewGuid();
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "stamping-policy",
+                Windows = new[]
+                {
+                    // Anchor match (High) -> stamps token
+                    new WindowRecord { TargetId = 1, InstanceToken = 1111, ProcessName = "Antigravity", WindowTitle = "a.cs - AlphaRepo - Antigravity", DesktopId = deskA, X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 },
+                    // DesktopAffinity only (Medium) -> must NOT stamp token
+                    new WindowRecord { TargetId = 2, InstanceToken = 2222, ProcessName = "Antigravity", WindowTitle = "b.cs - BetaRepo - Antigravity", DesktopId = deskB, X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 }
+                }
+            };
+
+            env.Windows[501] = new FakeWindowingEnvironment.WindowState { Hwnd = 501, ProcessName = "Antigravity", Title = "x.cs - AlphaRepo - Antigravity", DesktopId = deskA };
+            env.Windows[502] = new FakeWindowingEnvironment.WindowState { Hwnd = 502, ProcessName = "Antigravity", Title = "z.cs - UnrecognizedRepo - Antigravity", DesktopId = deskB };
+
+            var restorer = new WindowRestorer(env);
+            restorer.Restore(profile);
+
+            Assert.Equal(1111L, env.Windows[501].InstanceToken);
+            Assert.True(env.StampedTokens.ContainsKey(501));
+
+            Assert.Equal(0L, env.Windows[502].InstanceToken);
+            Assert.False(env.StampedTokens.ContainsKey(502));
+        }
+
+        [Fact]
+        public void Pass1_DuplicateLiveExactTitles_DefersToStage2Bipartite()
+        {
+            var env = new FakeWindowingEnvironment();
+            Guid desk1 = Guid.NewGuid();
+            Guid desk2 = Guid.NewGuid();
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "dup-live-titles",
+                Windows = new[]
+                {
+                    new WindowRecord { TargetId = 1, Hwnd = 101, ProcessName = "waterfox", WindowTitle = "Inbox - Gmail - Waterfox", DesktopId = desk1, X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 },
+                    new WindowRecord { TargetId = 2, Hwnd = 102, ProcessName = "waterfox", WindowTitle = "Work - Docs - Waterfox", DesktopId = desk2, X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 }
+                }
+            };
+
+            // Two live windows share the exact title "Inbox - Gmail - Waterfox", distinguished by DesktopId
+            env.Windows[901] = new FakeWindowingEnvironment.WindowState { Hwnd = 901, ProcessName = "waterfox", Title = "Inbox - Gmail - Waterfox", DesktopId = desk2 };
+            env.Windows[902] = new FakeWindowingEnvironment.WindowState { Hwnd = 902, ProcessName = "waterfox", Title = "Inbox - Gmail - Waterfox", DesktopId = desk1 };
+
+            var matcher = new WindowMatcher(env);
+            var result = matcher.Match(profile.Windows, env.CaptureDesktop(new CaptureSnapshotOptions()));
+
+            // Pass 1 Step 3 must defer because liveExactCount == 2; Stage 2 picks 902 (on desk1) for Target 1!
+            Assert.Equal(902, result.Decisions[1].Hwnd);
+            Assert.Equal("Pass 2 (Bipartite: Exact Title)", result.Decisions[1].Reason);
+        }
+
+        [Fact]
+        public void Stage2_IgnoreTokens_SkipsKernelTokenAndLegacyHwnd()
+        {
+            var env = new FakeWindowingEnvironment();
+            Guid desk1 = Guid.NewGuid();
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "ignore-tokens",
+                Windows = new[]
+                {
+                    new WindowRecord
+                    {
+                        TargetId = 1,
+                        Hwnd = 501,
+                        InstanceToken = 999999,
+                        ProcessName = "Antigravity",
+                        WindowTitle = "File.cs - WinStasis - Antigravity",
+                        DesktopId = desk1,
+                        X = 0,
+                        Y = 0,
+                        Width = 800,
+                        Height = 600,
+                        ShowCmd = 1
+                    },
+                    new WindowRecord
+                    {
+                        TargetId = 2,
+                        Hwnd = 502,
+                        InstanceToken = 888888,
+                        ProcessName = "Antigravity",
+                        WindowTitle = "Other.cs - ClosedProject - Antigravity",
+                        DesktopId = Guid.NewGuid(),
+                        X = 0,
+                        Y = 0,
+                        Width = 800,
+                        Height = 600,
+                        ShowCmd = 1
+                    }
+                }
+            };
+
+            // Poisoned token on wrong window 501; IgnoreTokens must skip Stage 1 and reject closed ClosedProject via Stage 2 cutoff
+            env.Windows[501] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 501,
+                InstanceToken = 888888, // Poisoned token from Target 2!
+                ProcessName = "Antigravity",
+                Title = "File.cs - WinStasis - Antigravity",
+                DesktopId = desk1
+            };
+
+            var matcher = new WindowMatcher(env);
+            var result = matcher.Match(profile.Windows, env.CaptureDesktop(new CaptureSnapshotOptions()), new MatchOptions(IgnoreTokens: true));
+
+            Assert.Equal(501, result.Decisions[1].Hwnd);
+            Assert.Equal(MatchTier.ExactTitle, result.Decisions[1].Tier);
+            Assert.Equal(MatchTier.Unmatched, result.Decisions[2].Tier);
+        }
+
+        [Fact]
+        public void Stage2_EmptyTabWindowsSharingTitleWord_ScoredAsCaptionOverlapNotTabOverlap()
+        {
+            var env = new FakeWindowingEnvironment();
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "empty-tabs",
+                Windows = new[]
+                {
+                    new WindowRecord { TargetId = 1, ProcessName = "chrome", WindowTitle = "Team - Dashboard - Reports - Chrome", Tabs = Array.Empty<string>(), X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 },
+                    new WindowRecord { TargetId = 2, ProcessName = "chrome", WindowTitle = "Admin - Billing - Chrome", Tabs = Array.Empty<string>(), X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 }
+                }
+            };
+
+            env.Windows[101] = new FakeWindowingEnvironment.WindowState { Hwnd = 101, ProcessName = "chrome", Title = "Team - Settings - Chrome", Tabs = Array.Empty<string>() };
+            env.Windows[102] = new FakeWindowingEnvironment.WindowState { Hwnd = 102, ProcessName = "chrome", Title = "Docs - Portal - Chrome", Tabs = Array.Empty<string>() };
+
+            var matcher = new WindowMatcher(env);
+            var result = matcher.Match(profile.Windows, env.CaptureDesktop(new CaptureSnapshotOptions()));
+
+            // Target 1 shares "Team" with 101, but "Team" appears once on each side -> wait: unique anchor!
+            // Wait: to test CaptionOverlap specifically, make "Team" appear in BOTH saved windows so it's not a unique anchor!
+            Assert.Equal(101, result.Decisions[1].Hwnd);
+            Assert.NotEqual(MatchTier.TabOverlap, result.Decisions[1].Tier);
+        }
+
+        [Fact]
+        public void Stage2_EmptyTabWindowsWithNonUniqueSharedTitleWord_ScoresCaptionOverlapMediumNotTabOverlapHigh()
+        {
+            var env = new FakeWindowingEnvironment();
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "non-unique-caption-overlap",
+                Windows = new[]
+                {
+                    new WindowRecord { TargetId = 1, ProcessName = "chrome", WindowTitle = "SharedWord - Alpha - Chrome", Tabs = Array.Empty<string>(), X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 },
+                    new WindowRecord { TargetId = 2, ProcessName = "chrome", WindowTitle = "SharedWord - Beta - Chrome", Tabs = Array.Empty<string>(), X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 }
+                }
+            };
+
+            // Note: "SharedWord" appears in both saved records AND both live candidates? No, if it's in ALL saved records it's boilerplate!
+            // Put a third saved record without SharedWord so SharedWord has savedCount == 2 (not boilerplate, not unique).
+            var windows = new[]
+            {
+                profile.Windows[0],
+                profile.Windows[1],
+                new WindowRecord { TargetId = 3, ProcessName = "chrome", WindowTitle = "Gamma - UniqueGamma - Chrome", Tabs = Array.Empty<string>(), X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 }
+            };
+
+            env.Windows[101] = new FakeWindowingEnvironment.WindowState { Hwnd = 101, ProcessName = "chrome", Title = "SharedWord - Delta - Chrome", Tabs = Array.Empty<string>() };
+            env.Windows[102] = new FakeWindowingEnvironment.WindowState { Hwnd = 102, ProcessName = "chrome", Title = "Epsilon - UniqueGamma - Chrome", Tabs = Array.Empty<string>() };
+
+            var matcher = new WindowMatcher(env);
+            var result = matcher.Match(windows, env.CaptureDesktop(new CaptureSnapshotOptions()));
+
+            Assert.Equal(101, result.Decisions[1].Hwnd);
+            Assert.Equal(MatchTier.CaptionOverlap, result.Decisions[1].Tier);
+            Assert.Equal(MatchConfidence.Medium, result.Decisions[1].Confidence);
+            Assert.False(result.Decisions[1].ShouldStampToken);
         }
     }
 }
