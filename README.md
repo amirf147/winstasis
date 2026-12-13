@@ -1,80 +1,88 @@
-# 🪟 WinStasis
+# WinStasis
 
-**A lightweight, native C# Window Session Manager built for power users.**
+[![GitHub Downloads](https://img.shields.io/github/downloads/amirf147/winstasis/total?label=GitHub%20Downloads)](https://github.com/amirf147/winstasis/releases)
+[![Latest Release](https://img.shields.io/github/v/release/amirf147/winstasis)](https://github.com/amirf147/winstasis/releases/latest)
+
+**A native C# Window Session Manager for Windows 10 and 11.**
 
 ![WinStasis Window Session Management Overview](docs/assets/winstasis-image.jpg)
 
-`winst` is a command-line utility designed to capture, save, and reliably restore the exact positions, sizes, states, and **Virtual Desktops** of Windows applications. It is built to maintain workspace state across reboots and ensure that application layouts, development environments, and auxiliary tools remain precisely where they belong.
+`winst` saves and restores window positions, sizes, show states, and **Virtual Desktop** assignments across application restarts and reboots.
 
+## Key Capabilities
 
-## 🚀 Features
+* **Exact Geometry & DPI Alignment:** Captures normal, snapped, minimized, and maximized bounds using Per-Monitor V2 DPI awareness and DWM frame margin compensation so adjacent snapped windows align flush with zero overlap.
+* **Virtual Desktop Tracking:** Saves and restores desktop assignments and pinned states across all Windows Virtual Desktops.
+* **Confidence-Gated Matching:** Uses kernel `InstanceToken` properties (`SetPropW`/`GetPropW`) inside a live session and multi-signal bipartite matching (exact title, workspace anchors, UIA tabs, desktop affinity) after restarts. Closed multi-instance workspaces report `[Not Found]` instead of hijacking unrelated open windows.
+* **Structural Window Filtering:** Ignores click-through overlays, tool windows, non-activating popups, and app-cloaked frames without hardcoded process blacklists.
+* **Safe Dry-Run Planning:** Preview match decisions, target desktops, and clamped coordinates with `--dry-run` before modifying any window.
 
-* **Contextual Geometry Capture:** Evaluates window show commands individually. Normal and snapped windows capture physical visible boundaries via the Desktop Window Manager (DWM). Minimized windows preserve their restored normal positions, avoiding off-screen placeholder coordinates. Maximized windows retain normal floating geometry mapped to the active monitor work area.
-* **DWM Frame Margin Compensation:** Automatically compensates for Windows 10 and 11 invisible resize borders (`SM_CXSIZEFRAME + SM_CXPADDEDBORDER`). Adjacent snapped windows align flush with zero pixel overlap.
-* **Ultrawide Snapped Column Persistence:** Preserves active snapped column and grid layouts on 21:9 and 32:9 displays without reverting to outdated pre-snap floating sizes.
-* **Per-Monitor V2 DPI Awareness:** Initializes process-level DPI context to ensure coordinate calculations, monitor boundaries, and DWM bounds operate in physical screen pixels across displays with disparate scaling factors.
-* **Two-Stage Multi-Signal Bipartite Matching:** Stage 1 validates live handles with `WindowClassifier` and claims verified intra-session windows via kernel `InstanceToken` properties (`SetPropW`/`GetPropW`). Stage 2 groups remaining windows by process and solves global maximum-weight assignment (Hungarian algorithm) across exact captions, cohort-relative workspace anchors, shallow UIA tab overlap, 3-way contextual geometry, and virtual desktop affinity.
-* **Structural Window Classification:** Filters out click-through HUD overlays (`WS_EX_LAYERED | WS_EX_TRANSPARENT`), tool windows (`WS_EX_TOOLWINDOW`), non-activating popups (`WS_EX_NOACTIVATE`), owned surfaces, and app-cloaked frames across capture and restore without hardcoded title or process exclusions.
-* **Omniscient Workspace Tracking:** Captures and restores window assignments across all Windows Virtual Desktops using COM interfaces, correctly reapplying pinned window states.
-* **Diagnostic Telemetry:** Provides structured `--verbose` output detailing HWNDs, window class names, Win32 style flags, DWM bounds, margin calculations, and matching pass reasons.
+For architectural internals and design rationale, see [CONTEXT.md](CONTEXT.md) and [docs/adr/](docs/adr/).
 
-
-## 🛠️ Usage & Installation
+## Installation
 
 ### Requirements
-* **For Users:** Windows 10 or 11 (64-bit). No .NET runtime installation is required, as published releases are completely self-contained.
-* **For Developers:** [.NET 10.0 SDK](https://dotnet.microsoft.com/download) is required. Dependencies are defined in the project files and restore automatically via NuGet.
+* **Users:** Windows 10 or 11 (64-bit). Published releases are self-contained and require no separate .NET runtime.
+* **Developers:** [.NET 10.0 SDK](https://dotnet.microsoft.com/download).
 
-### Global Installation (Add to PATH)
-To use `winst` globally from any terminal, publish it as a self-contained executable:
-```bash
-# Build a standalone executable
+### Install via WinGet
+```powershell
+winget install amirf147.WinStasis
+```
+*(You can also download `winst.exe` directly from [GitHub Releases](https://github.com/amirf147/winstasis/releases/latest).)*
+
+### Build from Source
+```powershell
+# Publish a standalone single-file executable to ./publish/winst.exe
 dotnet publish WinStasis/WinStasis.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o ./publish
 
-# The resulting winst.exe is placed in ./publish/
-# Add this folder to your system %PATH% environment variable.
+# Run unit tests
+dotnet test WinStasis.Tests/WinStasis.Tests.csproj -c Release
 ```
+Add `./publish/` to your `%PATH%` to invoke `winst` from any terminal.
 
-### Storage Location
-Saved session profiles are stored as JSON files in your local Windows AppData directory:
-`%LOCALAPPDATA%\WinStasis\sessions\`
-
-### Commands
+## Usage
 
 ![WinStasis Demo](docs/assets/winstasis-demo.gif)
 
-```bash
+```powershell
 # Save current layout across all Virtual Desktops
 winst save coding
 
-# Overwrite an existing profile with verbose diagnostic logging
+# Overwrite an existing profile with verbose diagnostic output
 winst save coding --force --verbose
-
-# Short flags are supported in any order
 winst save coding -f -v
 
-# List all windows in a profile with Target IDs and Virtual Desktops
+# List windows and Target IDs in a saved profile
 winst list coding
+
+# Preview restore plan without moving any windows
+winst restore coding --dry-run
+winst restore coding -n -v
+
+# Simulate cold-start matching by ignoring live kernel InstanceTokens
+winst restore coding --dry-run --ignore-tokens -v
 
 # Restore all windows in a profile
 winst restore coding
 
-# Restore a specific window by its Target ID
+# Restore a single window by Target ID (unminimizes if saved minimized)
 winst restore coding --target 5
-
-# Restore with verbose diagnostic output
 winst restore coding -t 5 -v
+
+# Allow geometry/order fallback when multi-instance titles and desktops changed
+winst restore coding --best-effort
 ```
 
-> **Note on Elevated Windows:** Windows User Interface Privilege Isolation (UIPI) prevents standard user processes from modifying windows owned by an Administrator process. To restore elevated applications (such as an Administrator terminal), run `winst` from an elevated prompt.
+> **Note on Elevated Windows:** Windows UIPI prevents a standard process from moving windows owned by an Administrator process. Run `winst` from an elevated prompt to restore Administrator windows.
 
+## Profile Storage & Format
 
-## 💾 Profile Storage & Format
-Profiles are serialized as human-readable JSON files inside `%LOCALAPPDATA%\WinStasis\sessions\`.
+Profiles are stored atomically as JSON files in `%LOCALAPPDATA%\WinStasis\sessions\`.
 
-### Session JSON Example
 ```json
 {
+  "SchemaVersion": 2,
   "ProfileName": "coding",
   "CreatedAt": "2026-10-26T22:00:00",
   "Windows": [
@@ -99,11 +107,8 @@ Profiles are serialized as human-readable JSON files inside `%LOCALAPPDATA%\WinS
 }
 ```
 * `ShowCmd`: `1` (Normal / Snapped), `2` (Minimized), `3` (Maximized).
-* `DesktopId`: GUID of the Virtual Desktop. `00000000-0000-0000-0000-000000000000` represents an unassigned or global workspace.
-* `IsPinned`: Set to `true` if the window is pinned to appear across all Virtual Desktops simultaneously.
+* `DesktopId`: Virtual Desktop GUID (`00000000-0000-0000-0000-000000000000` for unassigned/global).
+* `IsPinned`: `true` if the window appears across all Virtual Desktops.
 
-
-## 🛤️ Future Directions & Offshoots
-* **[vdtree: Verbose Window Inspector](https://github.com/amirf147/vdtree):** A read-only CLI tool providing structured metadata about the Windows desktop layer in a human-readable tree format.
-* **Caster UIA Context Engine:** A service utilizing Microsoft UI Automation to track keyboard focus inside specific application panes for context-aware speech grammars.
-* **Multi-Monitor Hardware Topology Mapping:** Investigating physical display EDID persistence and connection-loss remapping across dynamic docking events.
+## Related Projects
+* **[vdtree](https://github.com/amirf147/vdtree):** Read-only CLI inspector for the Windows desktop window tree.
