@@ -51,16 +51,13 @@ namespace WinStasis.Adapters
                 return true;
             }
 
-            if (trimmed.EndsWith(')'))
+            int parenIdx = trimmed.IndexOf(" (", StringComparison.Ordinal);
+            if (parenIdx > 0)
             {
-                int idx = trimmed.LastIndexOf(" (", StringComparison.Ordinal);
-                if (idx > 0)
+                string prefix = trimmed[..parenIdx].TrimEnd();
+                if (ExcludedTabNames.Contains(prefix))
                 {
-                    string prefix = trimmed[..idx].TrimEnd();
-                    if (ExcludedTabNames.Contains(prefix))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
 
