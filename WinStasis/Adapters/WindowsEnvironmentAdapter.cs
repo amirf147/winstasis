@@ -4,154 +4,154 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using WinStasis.Classification;
+using WinStasis.Geometry;
 using WinStasis.Interfaces;
 using WinStasis.Models;
 
 namespace WinStasis.Adapters
 {
-    public class WindowsEnvironmentAdapter : IWindowingEnvironment
+    public sealed class WindowsEnvironmentAdapter : IWindowingEnvironment
     {
         private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
         private const string InstanceTokenPropName = "WinStasis.InstanceToken";
         private readonly VirtualDesktopHelper _desktopHelper;
-        private int _lastOsError;
+        private readonly int _currentProcessId;
 
         public WindowsEnvironmentAdapter()
         {
             _desktopHelper = new VirtualDesktopHelper();
+            _currentProcessId = Environment.ProcessId;
         }
 
-        public int GetLastOsError() => _lastOsError;
-
-        public bool IsWindowAlive(long hwnd) => IsWindow((IntPtr)hwnd);
-
-        public bool IsWindowVisible(long hwnd) => IsWindowVisible((IntPtr)hwnd);
-
-        public string GetWindowTitle(long hwnd)
+        public DesktopSnapshot CaptureDesktop(CaptureSnapshotOptions options)
         {
-            StringBuilder titleBuilder = new(256);
-            _ = GetWindowText((IntPtr)hwnd, titleBuilder, 256);
-            return titleBuilder.ToString().Trim();
-        }
-
-        public string GetWindowProcessName(long hwnd)
-        {
-            _ = GetWindowThreadProcessId((IntPtr)hwnd, out uint processId);
-            try
+            var rawHandles = new List<IntPtr>();
+            EnumWindows((hWnd, _) =>
             {
-                using Process proc = Process.GetProcessById((int)processId);
-                return proc.ProcessName;
-            }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-
-        public bool IsAppWindow(long hwnd)
-        {
-            IntPtr hWnd = (IntPtr)hwnd;
-            if (!IsWindow(hWnd) || !IsWindowVisible(hWnd))
-                return false;
-
-            StringBuilder titleBuilder = new(256);
-            GetWindowText(hWnd, titleBuilder, 256);
-            string title = titleBuilder.ToString().Trim();
-            if (string.IsNullOrEmpty(title))
-                return false;
-
-            string processName = GetWindowProcessName(hwnd);
-            long style = GetWindowLongPtr(hWnd, GWL_STYLE).ToInt64();
-            long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
-            IntPtr owner = GetWindow(hWnd, GW_OWNER);
-            IntPtr rootOwner = GetAncestor(hWnd, GA_ROOTOWNER);
-
-            int cloaked = 0;
-            int hr = DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int));
-            int cloakedFlags = hr == 0 ? cloaked : 0;
-
-            NATIVE_WINDOWPLACEMENT placement = new() { length = Marshal.SizeOf<NATIVE_WINDOWPLACEMENT>() };
-            GetWindowPlacement(hWnd, ref placement);
-
-            int width, height;
-            if (placement.showCmd == 2)
-            {
-                width = placement.rcNormalPosition.Right - placement.rcNormalPosition.Left;
-                height = placement.rcNormalPosition.Bottom - placement.rcNormalPosition.Top;
-            }
-            else
-            {
-                GetWindowRect(hWnd, out NativeRect rect);
-                width = rect.Right - rect.Left;
-                height = rect.Bottom - rect.Top;
-            }
-
-            var metadata = new WindowMetadata(
-                IsAlive: true,
-                IsVisible: true,
-                Title: title,
-                ProcessName: processName,
-                Style: style,
-                ExStyle: exStyle,
-                HasOwner: owner != IntPtr.Zero,
-                HasExternalRootOwner: rootOwner != IntPtr.Zero && rootOwner != hWnd,
-                CloakedFlags: cloakedFlags,
-                Width: width,
-                Height: height
-            );
-
-            return WindowClassifier.IsAppWindow(metadata);
-        }
-
-        public IEnumerable<long> GetVisibleWindows()
-        {
-            var windows = new List<long>();
-            bool EnumCallback(IntPtr hWnd, IntPtr lParam)
-            {
-                if (IsAppWindow(hWnd.ToInt64()))
+                if (IsWindowVisible(hWnd))
                 {
-                    windows.Add(hWnd.ToInt64());
+                    rawHandles.Add(hWnd);
                 }
-                return true; // Keep enumerating
+                return true;
+            }, IntPtr.Zero);
+
+            var pidCache = new Dictionary<uint, string>();
+            var desktopNumbers = _desktopHelper.GetDesktopNumbers();
+            var windows = new List<LiveWindow>();
+
+            using IContainerTabProvider? tabProvider = options.IncludeTabs
+                ? new UiAutomationTabReader()
+                : null;
+
+            foreach (IntPtr hWnd in rawHandles)
+            {
+                if (!IsWindow(hWnd) || !IsWindowVisible(hWnd))
+                {
+                    continue;
+                }
+
+                _ = GetWindowThreadProcessId(hWnd, out uint pid);
+                if (pid == 0 || pid == (uint)_currentProcessId)
+                {
+                    continue;
+                }
+
+                string title = GetWindowTitle(hWnd);
+                if (string.IsNullOrEmpty(title))
+                {
+                    continue;
+                }
+
+                string processName = ResolveProcessName(pid, pidCache);
+                long style = GetWindowLongPtr(hWnd, GWL_STYLE).ToInt64();
+                long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
+                IntPtr owner = GetWindow(hWnd, GW_OWNER);
+                IntPtr rootOwner = GetAncestor(hWnd, GA_ROOTOWNER);
+
+                int cloaked = 0;
+                int hr = DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int));
+                int cloakedFlags = hr == 0 ? cloaked : 0;
+
+                WindowPlacement placement = GetWindowPlacement(hWnd);
+                WindowRect rawBounds = GetWindowBounds(hWnd);
+
+                int classWidth = placement.ShowCmd == 2 ? placement.NormalPosition.Width : rawBounds.Width;
+                int classHeight = placement.ShowCmd == 2 ? placement.NormalPosition.Height : rawBounds.Height;
+
+                var metadata = new WindowMetadata(
+                    IsAlive: true,
+                    IsVisible: true,
+                    Title: title,
+                    ProcessName: processName,
+                    Style: style,
+                    ExStyle: exStyle,
+                    HasOwner: owner != IntPtr.Zero,
+                    HasExternalRootOwner: rootOwner != IntPtr.Zero && rootOwner != hWnd,
+                    CloakedFlags: cloakedFlags,
+                    Width: classWidth,
+                    Height: classHeight);
+
+                if (!WindowClassifier.IsAppWindow(metadata))
+                {
+                    continue;
+                }
+
+                WindowRect visibleBounds = GetVisibleWindowBounds(hWnd, rawBounds);
+                WindowRect contextualBounds = WindowGeometryExtractor.ExtractContextualBounds(
+                    placement,
+                    rawBounds,
+                    visibleBounds,
+                    GetWorkAreaForRect);
+
+                Guid desktopId = _desktopHelper.GetWindowDesktopId(hWnd);
+                bool isPinned = _desktopHelper.IsWindowPinned(hWnd);
+                long token = GetPropW(hWnd, InstanceTokenPropName).ToInt64();
+                string[] tabs = tabProvider?.ReadWindowTabs(hWnd) ?? Array.Empty<string>();
+
+                WindowDiagnostics? diag = options.IncludeDiagnostics
+                    ? BuildDiagnostics(hWnd, style, exStyle, rawBounds, visibleBounds, placement)
+                    : null;
+
+                windows.Add(new LiveWindow(
+                    Hwnd: hWnd.ToInt64(),
+                    ProcessName: processName,
+                    Title: title,
+                    Placement: placement,
+                    ContextualBounds: contextualBounds,
+                    DesktopId: desktopId,
+                    IsPinned: isPinned,
+                    InstanceToken: token,
+                    Tabs: tabs,
+                    Diagnostics: diag));
             }
-            EnumWindows(EnumCallback, IntPtr.Zero);
-            return windows;
+
+            return new DesktopSnapshot(windows, desktopNumbers);
         }
 
-        public long GetWindowInstanceToken(long hwnd)
+        public IReadOnlyDictionary<long, string[]> ReadWindowTabs(IEnumerable<long> hwnds)
         {
-            if (hwnd == 0 || !IsWindow((IntPtr)hwnd)) return 0;
-            return GetPropW((IntPtr)hwnd, InstanceTokenPropName).ToInt64();
+            var result = new Dictionary<long, string[]>();
+            using var tabProvider = new UiAutomationTabReader();
+
+            foreach (long hwnd in hwnds)
+            {
+                if (hwnd == 0 || result.ContainsKey(hwnd))
+                {
+                    continue;
+                }
+
+                IntPtr hWnd = (IntPtr)hwnd;
+                result[hwnd] = IsWindow(hWnd)
+                    ? tabProvider.ReadWindowTabs(hWnd)
+                    : Array.Empty<string>();
+            }
+
+            return result;
         }
-
-        public void SetWindowInstanceToken(long hwnd, long token)
-        {
-            if (hwnd == 0 || token == 0 || !IsWindow((IntPtr)hwnd)) return;
-            _ = SetPropW((IntPtr)hwnd, InstanceTokenPropName, (IntPtr)token);
-        }
-
-        public string[] GetWindowTabs(long hwnd)
-        {
-            if (hwnd == 0 || !IsWindow((IntPtr)hwnd)) return Array.Empty<string>();
-            return UiAutomationTabReader.ReadWindowTabs((IntPtr)hwnd);
-        }
-
-        public Guid GetWindowDesktopId(long hwnd) => _desktopHelper.GetWindowDesktopId((IntPtr)hwnd);
-
-        public int GetDesktopNumber(Guid desktopId) => _desktopHelper.GetDesktopNumber(desktopId);
-
-        public bool IsWindowPinned(long hwnd) => _desktopHelper.IsWindowPinned((IntPtr)hwnd);
-
-        public void PinWindow(long hwnd) => _desktopHelper.PinWindow((IntPtr)hwnd);
-
-        public void UnpinWindow(long hwnd) => _desktopHelper.UnpinWindow((IntPtr)hwnd);
-
-        public bool MoveWindowToDesktop(long hwnd, Guid targetDesktopId) => 
-            _desktopHelper.MoveWindowToDesktop((IntPtr)hwnd, targetDesktopId);
 
         public WindowRect GetWorkAreaForRect(WindowRect targetRect)
         {
-            NativeRect nativeTarget = new NativeRect
+            var nativeTarget = new NativeRect
             {
                 Left = targetRect.Left,
                 Top = targetRect.Top,
@@ -160,28 +160,180 @@ namespace WinStasis.Adapters
             };
 
             IntPtr hMonitor = MonitorFromRect(ref nativeTarget, MONITOR_DEFAULTTONEAREST);
-            if (hMonitor == IntPtr.Zero) return targetRect;
+            if (hMonitor == IntPtr.Zero)
+            {
+                return targetRect;
+            }
 
-            MONITORINFO monitorInfo = new MONITORINFO();
-            monitorInfo.cbSize = Marshal.SizeOf<MONITORINFO>();
-
+            var monitorInfo = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
             if (GetMonitorInfo(hMonitor, ref monitorInfo))
             {
                 return new WindowRect(
                     monitorInfo.rcWork.Left,
                     monitorInfo.rcWork.Top,
                     monitorInfo.rcWork.Right,
-                    monitorInfo.rcWork.Bottom
-                );
+                    monitorInfo.rcWork.Bottom);
             }
 
-            return targetRect; // fallback
+            return targetRect;
         }
 
-        public WindowPlacement GetWindowPlacement(long hwnd)
+        public ApplyWindowResult ApplyWindowState(WindowApplyCommand command)
         {
-            NATIVE_WINDOWPLACEMENT nativePlacement = new() { length = Marshal.SizeOf<NATIVE_WINDOWPLACEMENT>() };
-            GetWindowPlacement((IntPtr)hwnd, ref nativePlacement);
+            IntPtr hWnd = (IntPtr)command.Hwnd;
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd))
+            {
+                return new ApplyWindowResult(
+                    PlacementSucceeded: false,
+                    PlacementWin32Error: 1400, // ERROR_INVALID_WINDOW_HANDLE
+                    PositionSucceeded: false,
+                    PositionWin32Error: 0,
+                    DesktopMoveFailed: false,
+                    AppliedMargins: default,
+                    CompensatedWin32Rect: default,
+                    PostDiagnostics: null,
+                    PostTitle: string.Empty);
+            }
+
+            bool desktopMoveFailed = false;
+            if (command.IsPinned)
+            {
+                _desktopHelper.PinWindow(hWnd);
+            }
+            else
+            {
+                if (_desktopHelper.IsWindowPinned(hWnd))
+                {
+                    _desktopHelper.UnpinWindow(hWnd);
+                }
+
+                if (command.TargetDesktopId != Guid.Empty)
+                {
+                    desktopMoveFailed = !_desktopHelper.MoveWindowToDesktop(hWnd, command.TargetDesktopId);
+                }
+            }
+
+            // Preserve existing flags, ptMinPosition, and ptMaxPosition from live placement.
+            var nativePlacement = new NATIVE_WINDOWPLACEMENT { length = Marshal.SizeOf<NATIVE_WINDOWPLACEMENT>() };
+            GetWindowPlacement(hWnd, ref nativePlacement);
+            nativePlacement.showCmd = command.TargetPlacement.ShowCmd;
+            nativePlacement.rcNormalPosition = new NativeRect
+            {
+                Left = command.TargetPlacement.NormalPosition.Left,
+                Top = command.TargetPlacement.NormalPosition.Top,
+                Right = command.TargetPlacement.NormalPosition.Right,
+                Bottom = command.TargetPlacement.NormalPosition.Bottom
+            };
+
+            bool placementOk = SetWindowPlacement(hWnd, ref nativePlacement);
+            int placementError = placementOk ? 0 : Marshal.GetLastWin32Error();
+
+            if (placementOk && command.TokenToStamp != 0)
+            {
+                _ = SetPropW(hWnd, InstanceTokenPropName, (IntPtr)command.TokenToStamp);
+            }
+
+            WindowFrameMargins margins = default;
+            WindowRect compensatedRect = default;
+            bool positionOk = true;
+            int positionError = 0;
+
+            if (placementOk && command.NeedsDwmCompensation)
+            {
+                WindowRect raw = GetWindowBounds(hWnd);
+                WindowRect visible = GetVisibleWindowBounds(hWnd, raw);
+                margins = ComputeFrameMargins(raw, visible);
+                compensatedRect = new WindowRect(
+                    command.ClampedTargetRect.Left - margins.Left,
+                    command.ClampedTargetRect.Top - margins.Top,
+                    command.ClampedTargetRect.Right + margins.Right,
+                    command.ClampedTargetRect.Bottom + margins.Bottom);
+
+                positionOk = SetWindowPos(
+                    hWnd,
+                    IntPtr.Zero,
+                    compensatedRect.Left,
+                    compensatedRect.Top,
+                    compensatedRect.Width,
+                    compensatedRect.Height,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+
+                if (!positionOk)
+                {
+                    positionError = Marshal.GetLastWin32Error();
+                }
+            }
+
+            WindowDiagnostics? postDiag = null;
+            string postTitle = string.Empty;
+            if (command.CapturePostDiagnostics)
+            {
+                postDiag = GetWindowDiagnostics(hWnd);
+                postTitle = GetWindowTitle(hWnd);
+            }
+
+            return new ApplyWindowResult(
+                PlacementSucceeded: placementOk,
+                PlacementWin32Error: placementError,
+                PositionSucceeded: positionOk,
+                PositionWin32Error: positionError,
+                DesktopMoveFailed: desktopMoveFailed,
+                AppliedMargins: margins,
+                CompensatedWin32Rect: compensatedRect,
+                PostDiagnostics: postDiag,
+                PostTitle: postTitle);
+        }
+
+        public void StampInstanceToken(long hwnd, long token)
+        {
+            if (hwnd == 0 || token == 0 || !IsWindow((IntPtr)hwnd))
+            {
+                return;
+            }
+
+            _ = SetPropW((IntPtr)hwnd, InstanceTokenPropName, (IntPtr)token);
+        }
+
+        public IReadOnlyDictionary<Guid, int> GetDesktopNumbers() => _desktopHelper.GetDesktopNumbers();
+
+        private static string ResolveProcessName(uint pid, Dictionary<uint, string> cache)
+        {
+            if (cache.TryGetValue(pid, out string? cached))
+            {
+                return cached;
+            }
+
+            string name = string.Empty;
+            try
+            {
+                using Process proc = Process.GetProcessById((int)pid);
+                name = proc.ProcessName;
+            }
+            catch
+            {
+            }
+
+            cache[pid] = name;
+            return name;
+        }
+
+        private static string GetWindowTitle(IntPtr hWnd)
+        {
+            int len = GetWindowTextLength(hWnd);
+            if (len <= 0)
+            {
+                return string.Empty;
+            }
+
+            var titleBuilder = new StringBuilder(len + 1);
+            _ = GetWindowText(hWnd, titleBuilder, titleBuilder.Capacity);
+            return titleBuilder.ToString().Trim();
+        }
+
+        private static WindowPlacement GetWindowPlacement(IntPtr hWnd)
+        {
+            var nativePlacement = new NATIVE_WINDOWPLACEMENT { length = Marshal.SizeOf<NATIVE_WINDOWPLACEMENT>() };
+            GetWindowPlacement(hWnd, ref nativePlacement);
 
             return new WindowPlacement
             {
@@ -190,43 +342,22 @@ namespace WinStasis.Adapters
                     nativePlacement.rcNormalPosition.Left,
                     nativePlacement.rcNormalPosition.Top,
                     nativePlacement.rcNormalPosition.Right,
-                    nativePlacement.rcNormalPosition.Bottom
-                )
+                    nativePlacement.rcNormalPosition.Bottom)
             };
         }
 
-        public bool SetWindowPlacement(long hwnd, WindowPlacement placement)
+        private static WindowRect GetWindowBounds(IntPtr hWnd)
         {
-            // We need to fetch the current placement to avoid overwriting other fields (flags, min/max pos)
-            NATIVE_WINDOWPLACEMENT nativePlacement = new() { length = Marshal.SizeOf<NATIVE_WINDOWPLACEMENT>() };
-            GetWindowPlacement((IntPtr)hwnd, ref nativePlacement);
-
-            nativePlacement.showCmd = placement.ShowCmd;
-            nativePlacement.rcNormalPosition = new NativeRect
-            {
-                Left = placement.NormalPosition.Left,
-                Top = placement.NormalPosition.Top,
-                Right = placement.NormalPosition.Right,
-                Bottom = placement.NormalPosition.Bottom
-            };
-
-            bool ok = SetWindowPlacement((IntPtr)hwnd, ref nativePlacement);
-            _lastOsError = ok ? 0 : Marshal.GetLastWin32Error();
-            return ok;
-        }
-
-        public WindowRect GetWindowBounds(long hwnd)
-        {
-            if (GetWindowRect((IntPtr)hwnd, out NativeRect rect))
+            if (GetWindowRect(hWnd, out NativeRect rect))
             {
                 return new WindowRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
             }
-            return new WindowRect(0, 0, 0, 0);
+            return default;
         }
 
-        public WindowRect GetVisibleWindowBounds(long hwnd)
+        private static WindowRect GetVisibleWindowBounds(IntPtr hWnd, WindowRect fallbackRawBounds)
         {
-            int hr = DwmGetWindowAttribute((IntPtr)hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out NativeRect dwmRect, Marshal.SizeOf<NativeRect>());
+            int hr = DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out NativeRect dwmRect, Marshal.SizeOf<NativeRect>());
             if (hr == 0)
             {
                 int width = dwmRect.Right - dwmRect.Left;
@@ -236,61 +367,46 @@ namespace WinStasis.Adapters
                     return new WindowRect(dwmRect.Left, dwmRect.Top, dwmRect.Right, dwmRect.Bottom);
                 }
             }
-            return GetWindowBounds(hwnd);
+            return fallbackRawBounds;
         }
 
-        public WindowFrameMargins GetFrameMargins(long hwnd)
+        private static WindowFrameMargins ComputeFrameMargins(WindowRect rawRect, WindowRect visibleRect) =>
+            new(
+                left: visibleRect.Left - rawRect.Left,
+                top: visibleRect.Top - rawRect.Top,
+                right: rawRect.Right - visibleRect.Right,
+                bottom: rawRect.Bottom - visibleRect.Bottom);
+
+        private static WindowDiagnostics GetWindowDiagnostics(IntPtr hWnd)
         {
-            WindowRect winRect = GetWindowBounds(hwnd);
-            WindowRect dwmRect = GetVisibleWindowBounds(hwnd);
-
-            return new WindowFrameMargins(
-                left: dwmRect.Left - winRect.Left,
-                top: dwmRect.Top - winRect.Top,
-                right: winRect.Right - dwmRect.Right,
-                bottom: winRect.Bottom - dwmRect.Bottom
-            );
-        }
-
-        public bool SetWindowPosition(long hwnd, WindowRect win32Rect)
-        {
-            bool ok = SetWindowPos(
-                (IntPtr)hwnd,
-                IntPtr.Zero,
-                win32Rect.Left,
-                win32Rect.Top,
-                win32Rect.Width,
-                win32Rect.Height,
-                SWP_NOZORDER | SWP_NOACTIVATE
-            );
-            _lastOsError = ok ? 0 : Marshal.GetLastWin32Error();
-            return ok;
-        }
-
-        public WindowDiagnostics GetWindowDiagnostics(long hwnd)
-        {
-            IntPtr hWnd = (IntPtr)hwnd;
-            StringBuilder classBuilder = new(256);
-            GetClassName(hWnd, classBuilder, 256);
-            string className = classBuilder.ToString();
-
             long style = GetWindowLongPtr(hWnd, GWL_STYLE).ToInt64();
             long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
+            WindowRect rawRect = GetWindowBounds(hWnd);
+            WindowRect visibleRect = GetVisibleWindowBounds(hWnd, rawRect);
+            WindowPlacement placement = GetWindowPlacement(hWnd);
+            return BuildDiagnostics(hWnd, style, exStyle, rawRect, visibleRect, placement);
+        }
 
-            WindowRect rawRect = GetWindowBounds(hwnd);
-            WindowRect visibleRect = GetVisibleWindowBounds(hwnd);
-            WindowPlacement placement = GetWindowPlacement(hwnd);
-            WindowFrameMargins margins = GetFrameMargins(hwnd);
+        private static WindowDiagnostics BuildDiagnostics(
+            IntPtr hWnd,
+            long style,
+            long exStyle,
+            WindowRect rawRect,
+            WindowRect visibleRect,
+            WindowPlacement placement)
+        {
+            var classBuilder = new StringBuilder(256);
+            _ = GetClassName(hWnd, classBuilder, classBuilder.Capacity);
 
             return new WindowDiagnostics
             {
-                ClassName = className,
+                ClassName = classBuilder.ToString(),
                 Style = style,
                 ExStyle = exStyle,
                 RawWin32Rect = rawRect,
                 VisibleDwmRect = visibleRect,
                 NormalPositionRect = placement.NormalPosition,
-                FrameMargins = margins
+                FrameMargins = ComputeFrameMargins(rawRect, visibleRect)
             };
         }
 
@@ -298,7 +414,7 @@ namespace WinStasis.Adapters
         // WIN32 INTEROP (PRIVATE TO ADAPTER)
         // =====================================================================
 
-        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr GetPropW(IntPtr hWnd, string lpString);
@@ -313,12 +429,8 @@ namespace WinStasis.Adapters
         [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
         private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
 
-        private static IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex)
-        {
-            if (IntPtr.Size == 8)
-                return GetWindowLongPtr64(hWnd, nIndex);
-            return new IntPtr(GetWindowLong32(hWnd, nIndex));
-        }
+        private static IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex) =>
+            IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, nIndex) : new IntPtr(GetWindowLong32(hWnd, nIndex));
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
@@ -337,6 +449,7 @@ namespace WinStasis.Adapters
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out NativeRect pvAttribute, int cbAttribute);
 
         private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        private const int DWMWA_CLOAKED = 14;
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -353,8 +466,6 @@ namespace WinStasis.Adapters
         private const uint GW_OWNER = 4;
         private const uint GA_ROOTOWNER = 3;
 
-        private const int DWMWA_CLOAKED = 14;
-
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -366,6 +477,9 @@ namespace WinStasis.Adapters
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);

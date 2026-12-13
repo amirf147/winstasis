@@ -1,5 +1,4 @@
 using System;
-using WinStasis.Interfaces;
 using WinStasis.Models;
 
 namespace WinStasis.Geometry
@@ -11,9 +10,10 @@ namespace WinStasis.Geometry
     public static class WindowGeometryExtractor
     {
         public static WindowRect ExtractContextualBounds(
-            IWindowingEnvironment env,
-            long hwnd,
-            WindowPlacement placement)
+            WindowPlacement placement,
+            WindowRect rawBounds,
+            WindowRect visibleBounds,
+            Func<WindowRect, WindowRect> getWorkArea)
         {
             if (placement.ShowCmd == 2) // Minimized
             {
@@ -23,8 +23,8 @@ namespace WinStasis.Geometry
             if (placement.ShowCmd == 3) // Maximized
             {
                 WindowRect normalPos = placement.NormalPosition;
-                WindowRect normWorkArea = env.GetWorkAreaForRect(normalPos);
-                WindowRect activeWorkArea = env.GetWorkAreaForRect(env.GetWindowBounds(hwnd));
+                WindowRect normWorkArea = getWorkArea(normalPos);
+                WindowRect activeWorkArea = getWorkArea(rawBounds);
 
                 if (normWorkArea.Left != activeWorkArea.Left || normWorkArea.Top != activeWorkArea.Top)
                 {
@@ -43,7 +43,7 @@ namespace WinStasis.Geometry
             }
 
             // ShowCmd == 1 (Normal / Snapped, or default)
-            return env.GetVisibleWindowBounds(hwnd);
+            return visibleBounds;
         }
     }
 }

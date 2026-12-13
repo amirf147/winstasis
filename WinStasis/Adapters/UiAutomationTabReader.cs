@@ -1,26 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
+using WinStasis.Interfaces;
 
 namespace WinStasis.Adapters
 {
     /// <summary>
     /// Shallow native COM reader for UI Automation TabItem elements.
-    /// Marshals tab names in a single bulk cross-process query.
+    /// Reuses a single STA COM session per pass and explicitly releases COM RCWs.
     /// </summary>
-    public static class UiAutomationTabReader
+    public sealed class UiAutomationTabReader : IContainerTabProvider
     {
         private const int TreeScope_Descendants = 4;
         private const int UIA_ControlTypePropertyId = 30003;
         private const int UIA_TabItemControlTypeId = 50019;
         private const int UIA_NamePropertyId = 30005;
         private const int MaxTabsPerWindow = 64;
-
-        private const uint WM_GETOBJECT = 0x003D;
-        private const int OBJID_CLIENT = -4;
-        private const uint SMTO_ABORTIFHUNG = 0x0002;
 
         private static readonly HashSet<string> ExcludedTabNames = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -32,61 +27,76 @@ namespace WinStasis.Adapters
             "Comments"
         };
 
-        public static string[] ReadWindowTabs(IntPtr hWnd)
+        private IUIAutomation? _uia;
+        private IUIAutomationCondition? _tabCondition;
+        private IUIAutomationCacheRequest? _cacheRequest;
+        private IUIAutomationCondition? _rawView;
+        private bool _initFailed;
+        private bool _disposed;
+
+        /// <summary>
+        /// Filters out IDE bottom-panel tabs including shortcut suffixes such as
+        /// "Problems (Ctrl+Shift+M)" or "Terminal (Ctrl+`)".
+        /// </summary>
+        public static bool IsExcludedTabName(string name)
         {
-            if (hWnd == IntPtr.Zero)
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return true;
+            }
+
+            string trimmed = name.Trim();
+            if (ExcludedTabNames.Contains(trimmed))
+            {
+                return true;
+            }
+
+            if (trimmed.EndsWith(')'))
+            {
+                int idx = trimmed.LastIndexOf(" (", StringComparison.Ordinal);
+                if (idx > 0)
+                {
+                    string prefix = trimmed[..idx].TrimEnd();
+                    if (ExcludedTabNames.Contains(prefix))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        public static string[] ReadWindowTabsOnce(IntPtr hWnd)
+        {
+            using var provider = new UiAutomationTabReader();
+            return provider.ReadWindowTabs(hWnd);
+        }
+
+        public string[] ReadWindowTabs(IntPtr hWnd)
+        {
+            if (_disposed || _initFailed || hWnd == IntPtr.Zero)
             {
                 return Array.Empty<string>();
             }
 
+            IUIAutomationElement? rootElement = null;
+            IUIAutomationElementArray? tabElements = null;
+
             try
             {
-                var sb = new StringBuilder(256);
-                GetClassName(hWnd, sb, sb.Capacity);
-                string className = sb.ToString();
-                bool isMozilla = className.Equals("MozillaWindowClass", StringComparison.OrdinalIgnoreCase);
+                if (!EnsureInitialized())
+                {
+                    return Array.Empty<string>();
+                }
 
-                var uia = (IUIAutomation)new CUIAutomation();
-                uia.ElementFromHandle(hWnd, out var rootElement);
+                _uia!.ElementFromHandle(hWnd, out rootElement);
                 if (rootElement == null)
                 {
                     return Array.Empty<string>();
                 }
 
-                uia.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_TabItemControlTypeId, out var tabCondition);
-                if (tabCondition == null)
-                {
-                    return Array.Empty<string>();
-                }
-
-                uia.CreateCacheRequest(out var cacheRequest);
-                if (cacheRequest == null)
-                {
-                    return Array.Empty<string>();
-                }
-
-                cacheRequest.AddProperty(UIA_NamePropertyId);
-
-                // Use RawViewCondition to traverse cloaked/background desktop subtrees (DWM_CLOAKED_SHELL)
-                uia.get_RawViewCondition(out var rawView);
-                if (rawView != null)
-                {
-                    cacheRequest.put_TreeFilter(rawView);
-                }
-
-                rootElement.FindAllBuildCache(TreeScope_Descendants, tabCondition, cacheRequest, out var tabElements);
-
-                // Gecko lazy accessibility initialization: if MozillaWindowClass returned 0 elements,
-                // wake the accessible root via WM_GETOBJECT and retry once after a short warmup.
-                if (isMozilla && (tabElements == null || tabElements.Length == 0))
-                {
-                    SendMessageTimeout(hWnd, WM_GETOBJECT, IntPtr.Zero, (IntPtr)OBJID_CLIENT, SMTO_ABORTIFHUNG, 100, out _);
-                    Thread.Sleep(50);
-                    uia.ElementFromHandle(hWnd, out var refreshedRoot);
-                    var searchRoot = refreshedRoot ?? rootElement;
-                    searchRoot.FindAllBuildCache(TreeScope_Descendants, tabCondition, cacheRequest, out tabElements);
-                }
-
+                rootElement.FindAllBuildCache(TreeScope_Descendants, _tabCondition!, _cacheRequest!, out tabElements);
                 if (tabElements == null)
                 {
                     return Array.Empty<string>();
@@ -103,20 +113,28 @@ namespace WinStasis.Adapters
 
                 for (int i = 0; i < count && tabs.Count < MaxTabsPerWindow; i++)
                 {
-                    tabElements.GetElement(i, out var tabElement);
-                    if (tabElement == null)
+                    IUIAutomationElement? tabElement = null;
+                    try
                     {
-                        continue;
-                    }
-
-                    tabElement.GetCachedPropertyValue(UIA_NamePropertyId, out object? nameObj);
-                    if (nameObj is string name)
-                    {
-                        string trimmed = name.Trim();
-                        if (!string.IsNullOrEmpty(trimmed) && !ExcludedTabNames.Contains(trimmed))
+                        tabElements.GetElement(i, out tabElement);
+                        if (tabElement == null)
                         {
-                            tabs.Add(trimmed);
+                            continue;
                         }
+
+                        tabElement.GetCachedPropertyValue(UIA_NamePropertyId, out object? nameObj);
+                        if (nameObj is string name)
+                        {
+                            string trimmed = name.Trim();
+                            if (!IsExcludedTabName(trimmed))
+                            {
+                                tabs.Add(trimmed);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseCom(tabElement);
                     }
                 }
 
@@ -126,20 +144,83 @@ namespace WinStasis.Adapters
             {
                 return Array.Empty<string>();
             }
+            finally
+            {
+                ReleaseCom(tabElements);
+                ReleaseCom(rootElement);
+            }
         }
 
-        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+        private bool EnsureInitialized()
+        {
+            if (_uia != null && _tabCondition != null && _cacheRequest != null)
+            {
+                return true;
+            }
 
-        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern IntPtr SendMessageTimeout(
-            IntPtr hWnd,
-            uint Msg,
-            IntPtr wParam,
-            IntPtr lParam,
-            uint fuFlags,
-            uint uTimeout,
-            out IntPtr lpdwResult);
+            try
+            {
+                _uia = (IUIAutomation)new CUIAutomation();
+                _uia.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_TabItemControlTypeId, out _tabCondition);
+                _uia.CreateCacheRequest(out _cacheRequest);
+
+                if (_tabCondition == null || _cacheRequest == null)
+                {
+                    ReleaseSharedCom();
+                    _initFailed = true;
+                    return false;
+                }
+
+                _cacheRequest.AddProperty(UIA_NamePropertyId);
+                _uia.get_RawViewCondition(out _rawView);
+                if (_rawView != null)
+                {
+                    _cacheRequest.put_TreeFilter(_rawView);
+                }
+
+                return true;
+            }
+            catch
+            {
+                ReleaseSharedCom();
+                _initFailed = true;
+                return false;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            ReleaseSharedCom();
+        }
+
+        private void ReleaseSharedCom()
+        {
+            ReleaseCom(_rawView);
+            _rawView = null;
+
+            ReleaseCom(_cacheRequest);
+            _cacheRequest = null;
+
+            ReleaseCom(_tabCondition);
+            _tabCondition = null;
+
+            ReleaseCom(_uia);
+            _uia = null;
+        }
+
+        private static void ReleaseCom(object? obj)
+        {
+            if (obj != null && Marshal.IsComObject(obj))
+            {
+                Marshal.ReleaseComObject(obj);
+            }
+        }
 
         // =====================================================================
         // NATIVE COM DEFINITIONS (UIAutomationCore.dll)
@@ -157,47 +238,26 @@ namespace WinStasis.Adapters
         [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IUIAutomation
         {
-            // 0: CompareElements
             void CompareElements(IntPtr el1, IntPtr el2, [MarshalAs(UnmanagedType.Bool)] out bool areSame);
-            // 1: CompareRuntimeIds
             void CompareRuntimeIds(IntPtr runtimeId1, IntPtr runtimeId2, [MarshalAs(UnmanagedType.Bool)] out bool areSame);
-            // 2: GetRootElement
             void GetRootElement(out IUIAutomationElement root);
-            // 3: ElementFromHandle
             void ElementFromHandle(IntPtr hwnd, out IUIAutomationElement element);
-            // 4: ElementFromPoint
             void ElementFromPoint(NativePoint pt, out IUIAutomationElement element);
-            // 5: GetFocusedElement
             void GetFocusedElement(out IUIAutomationElement element);
-            // 6: GetRootElementBuildCache
             void GetRootElementBuildCache(IUIAutomationCacheRequest cacheRequest, out IUIAutomationElement root);
-            // 7: ElementFromHandleBuildCache
             void ElementFromHandleBuildCache(IntPtr hwnd, IUIAutomationCacheRequest cacheRequest, out IUIAutomationElement element);
-            // 8: ElementFromPointBuildCache
             void ElementFromPointBuildCache(NativePoint pt, IUIAutomationCacheRequest cacheRequest, out IUIAutomationElement element);
-            // 9: GetFocusedElementBuildCache
             void GetFocusedElementBuildCache(IUIAutomationCacheRequest cacheRequest, out IUIAutomationElement element);
-            // 10: CreateTreeWalker
             void CreateTreeWalker(IUIAutomationCondition pCondition, out IntPtr walker);
-            // 11: get_ControlViewWalker
             void get_ControlViewWalker(out IntPtr walker);
-            // 12: get_ContentViewWalker
             void get_ContentViewWalker(out IntPtr walker);
-            // 13: get_RawViewWalker
             void get_RawViewWalker(out IntPtr walker);
-            // 14: get_RawViewCondition
             void get_RawViewCondition(out IUIAutomationCondition condition);
-            // 15: get_ControlViewCondition
             void get_ControlViewCondition(out IUIAutomationCondition condition);
-            // 16: get_ContentViewCondition
             void get_ContentViewCondition(out IUIAutomationCondition condition);
-            // 17: CreateCacheRequest
             void CreateCacheRequest(out IUIAutomationCacheRequest cacheRequest);
-            // 18: CreateTrueCondition
             void CreateTrueCondition(out IUIAutomationCondition newCondition);
-            // 19: CreateFalseCondition
             void CreateFalseCondition(out IUIAutomationCondition newCondition);
-            // 20: CreatePropertyCondition
             void CreatePropertyCondition(int propertyId, [MarshalAs(UnmanagedType.Struct)] object value, out IUIAutomationCondition newCondition);
         }
 
@@ -258,4 +318,3 @@ namespace WinStasis.Adapters
         }
     }
 }
-

@@ -8,6 +8,7 @@ namespace WinStasis.Models
     /// </summary>
     public class SessionProfile
     {
+        public int SchemaVersion { get; set; } = 1;
         public string ProfileName { get; set; } = string.Empty;
         public DateTime CreatedAt { get; set; } = DateTime.Now;
         public WindowRecord[] Windows { get; set; } = Array.Empty<WindowRecord>();
