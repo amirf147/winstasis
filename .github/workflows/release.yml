@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
@@ -28,11 +30,67 @@ jobs:
       - name: Publish Single-File Executable
         run: dotnet publish WinStasis/WinStasis.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o ./publish
 
+      - name: Generate Release Notes
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $repo = "${{ github.repository }}"
+          $curated = "docs/releases/$tag.md"
+
+          if (Test-Path $curated) {
+            Copy-Item $curated ./release_notes.md
+            exit 0
+          }
+
+          $prevTag = ""
+          try {
+            $prevTag = (git describe --tags --abbrev=0 --match "v*" "$tag^" 2>$null).Trim()
+          } catch {}
+
+          $range = if ($prevTag) { "$prevTag..$tag" } else { $tag }
+          $commits = git log $range --no-merges --pretty=format:"%s (%h)"
+
+          $groups = [ordered]@{
+            "Features" = @()
+            "Fixes" = @()
+            "Architecture & Refactoring" = @()
+            "CI & Build" = @()
+            "Documentation" = @()
+            "Other Changes" = @()
+          }
+
+          foreach ($line in $commits) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -match '^feat(\([^)]+\))?:\s*(.+)$') { $groups["Features"] += $Matches[2] }
+            elseif ($line -match '^fix(\([^)]+\))?:\s*(.+)$') { $groups["Fixes"] += $Matches[2] }
+            elseif ($line -match '^refactor(\([^)]+\))?:\s*(.+)$') { $groups["Architecture & Refactoring"] += $Matches[2] }
+            elseif ($line -match '^(ci|build)(\([^)]+\))?:\s*(.+)$') { $groups["CI & Build"] += $Matches[3] }
+            elseif ($line -match '^docs(\([^)]+\))?:\s*(.+)$') { $groups["Documentation"] += $Matches[2] }
+            else { $groups["Other Changes"] += $line }
+          }
+
+          $out = @("## What's Changed", "")
+          foreach ($key in $groups.Keys) {
+            if ($groups[$key].Count -gt 0) {
+              $out += "### $key"
+              foreach ($item in $groups[$key]) {
+                $out += "* $item"
+              }
+              $out += ""
+            }
+          }
+
+          if ($prevTag) {
+            $out += "**Full Changelog**: https://github.com/$repo/compare/$prevTag...$tag"
+          }
+
+          $out -join "`n" | Set-Content -Path ./release_notes.md -Encoding utf8
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: ./publish/winst.exe
-          generate_release_notes: true
+          body_path: ./release_notes.md
 
   publish-winget:
     needs: build-and-release

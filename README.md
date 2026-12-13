@@ -109,6 +109,3 @@ Profiles are stored atomically as JSON files in `%LOCALAPPDATA%\WinStasis\sessio
 * `ShowCmd`: `1` (Normal / Snapped), `2` (Minimized), `3` (Maximized).
 * `DesktopId`: Virtual Desktop GUID (`00000000-0000-0000-0000-000000000000` for unassigned/global).
 * `IsPinned`: `true` if the window appears across all Virtual Desktops.
-
-## Related Projects
-* **[vdtree](https://github.com/amirf147/vdtree):** Read-only CLI inspector for the Windows desktop window tree.
