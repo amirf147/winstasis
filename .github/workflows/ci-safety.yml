@@ -22,3 +22,19 @@ jobs:
 
       - name: Run Repository Safety Checker
         run: python scripts/check_repo_safety.py
+
+  build-and-test:
+    name: Build & Unit Tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run Unit Tests
+        run: dotnet test WinStasis.Tests/WinStasis.Tests.csproj -c Release --verbosity normal
