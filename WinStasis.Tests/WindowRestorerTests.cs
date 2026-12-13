@@ -1,211 +1,15 @@
 using System;
-using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using WinStasis;
-using WinStasis.Interfaces;
+using WinStasis.Cli;
+using WinStasis.Matching;
 using WinStasis.Models;
+using WinStasis.Restore;
 using Xunit;
 
 namespace WinStasis.Tests
 {
-    public class FakeWindowingEnvironment : IWindowingEnvironment
-    {
-        public class WindowState
-        {
-            public long Hwnd { get; set; }
-            public long InstanceToken { get; set; }
-            public string[] Tabs { get; set; } = Array.Empty<string>();
-            public bool IsAlive { get; set; } = true;
-            public bool IsVisible { get; set; } = true;
-            public bool IsApp { get; set; } = true;
-            public string Title { get; set; } = string.Empty;
-            public string ProcessName { get; set; } = string.Empty;
-            public string ClassName { get; set; } = "TestWindow";
-            public long Style { get; set; } = 0;
-            public long ExStyle { get; set; } = 0;
-            public bool IsPinned { get; set; }
-            public Guid DesktopId { get; set; } = Guid.Empty;
-            public WindowPlacement Placement { get; set; } = new()
-            {
-                ShowCmd = 1,
-                NormalPosition = new WindowRect(100, 100, 1100, 900)
-            };
-            public WindowRect? WindowBounds { get; set; }
-            public WindowRect? VisibleBounds { get; set; }
-            public WindowFrameMargins? FrameMargins { get; set; }
-        }
-
-        public Dictionary<long, WindowState> Windows { get; } = new();
-        public WindowRect WorkArea { get; set; } = new(0, 0, 1920, 1080);
-        public Func<WindowRect, WindowRect>? WorkAreaLookup { get; set; }
-        public Dictionary<long, WindowPlacement> AppliedPlacements { get; } = new();
-        public Dictionary<long, WindowRect> AppliedPositions { get; } = new();
-        public Dictionary<Guid, int> DesktopNumbers { get; } = new();
-        public int LastOsError { get; set; }
-        public bool FailSetWindowPlacement { get; set; }
-        public bool FailSetWindowPosition { get; set; }
-        public bool FailMoveWindowToDesktop { get; set; }
-
-        public bool IsWindowAlive(long hwnd) => Windows.TryGetValue(hwnd, out var w) && w.IsAlive;
-
-        public bool IsWindowVisible(long hwnd) => Windows.TryGetValue(hwnd, out var w) && w.IsVisible;
-
-        public bool IsAppWindow(long hwnd) => Windows.TryGetValue(hwnd, out var w) && w.IsApp;
-
-        public string GetWindowTitle(long hwnd) => Windows.TryGetValue(hwnd, out var w) ? w.Title : string.Empty;
-
-        public string GetWindowProcessName(long hwnd) => Windows.TryGetValue(hwnd, out var w) ? w.ProcessName : string.Empty;
-
-        public IEnumerable<long> GetVisibleWindows() =>
-            Windows.Values.Where(w => w.IsVisible && w.IsApp).Select(w => w.Hwnd);
-
-        public long GetWindowInstanceToken(long hwnd) =>
-            Windows.TryGetValue(hwnd, out var w) ? w.InstanceToken : 0;
-
-        public void SetWindowInstanceToken(long hwnd, long token)
-        {
-            if (Windows.TryGetValue(hwnd, out var w)) w.InstanceToken = token;
-        }
-
-        public string[] GetWindowTabs(long hwnd) =>
-            Windows.TryGetValue(hwnd, out var w) ? w.Tabs : Array.Empty<string>();
-
-        public Guid GetWindowDesktopId(long hwnd) =>
-            Windows.TryGetValue(hwnd, out var w) ? w.DesktopId : Guid.Empty;
-
-        public int GetDesktopNumber(Guid desktopId) =>
-            DesktopNumbers.TryGetValue(desktopId, out int num) ? num : 1;
-
-        public bool IsWindowPinned(long hwnd) => Windows.TryGetValue(hwnd, out var w) && w.IsPinned;
-
-        public void PinWindow(long hwnd)
-        {
-            if (Windows.TryGetValue(hwnd, out var w)) w.IsPinned = true;
-        }
-
-        public void UnpinWindow(long hwnd)
-        {
-            if (Windows.TryGetValue(hwnd, out var w)) w.IsPinned = false;
-        }
-
-        public bool MoveWindowToDesktop(long hwnd, Guid targetDesktopId)
-        {
-            if (FailMoveWindowToDesktop) return false;
-            if (Windows.TryGetValue(hwnd, out var w))
-            {
-                w.DesktopId = targetDesktopId;
-                return true;
-            }
-            return false;
-        }
-
-        public WindowRect GetWorkAreaForRect(WindowRect targetRect) => WorkAreaLookup?.Invoke(targetRect) ?? WorkArea;
-
-        public WindowPlacement GetWindowPlacement(long hwnd)
-        {
-            if (Windows.TryGetValue(hwnd, out var w))
-            {
-                return new WindowPlacement
-                {
-                    ShowCmd = w.Placement.ShowCmd,
-                    NormalPosition = new WindowRect(
-                        w.Placement.NormalPosition.Left,
-                        w.Placement.NormalPosition.Top,
-                        w.Placement.NormalPosition.Right,
-                        w.Placement.NormalPosition.Bottom
-                    )
-                };
-            }
-            return new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 800, 600) };
-        }
-
-        public bool SetWindowPlacement(long hwnd, WindowPlacement placement)
-        {
-            if (FailSetWindowPlacement) return false;
-            if (Windows.TryGetValue(hwnd, out var w))
-            {
-                w.Placement = placement;
-                AppliedPlacements[hwnd] = placement;
-                return true;
-            }
-            return false;
-        }
-
-        public WindowRect GetWindowBounds(long hwnd)
-        {
-            if (Windows.TryGetValue(hwnd, out var w))
-            {
-                return w.WindowBounds ?? w.Placement.NormalPosition;
-            }
-            return new WindowRect(0, 0, 0, 0);
-        }
-
-        public WindowRect GetVisibleWindowBounds(long hwnd)
-        {
-            if (Windows.TryGetValue(hwnd, out var w))
-            {
-                return w.VisibleBounds ?? GetWindowBounds(hwnd);
-            }
-            return new WindowRect(0, 0, 0, 0);
-        }
-
-        public WindowFrameMargins GetFrameMargins(long hwnd)
-        {
-            if (Windows.TryGetValue(hwnd, out var w))
-            {
-                if (w.FrameMargins.HasValue)
-                {
-                    return w.FrameMargins.Value;
-                }
-
-                if (w.WindowBounds.HasValue && w.VisibleBounds.HasValue)
-                {
-                    WindowRect win = w.WindowBounds.Value;
-                    WindowRect dwm = w.VisibleBounds.Value;
-                    return new WindowFrameMargins(
-                        dwm.Left - win.Left,
-                        dwm.Top - win.Top,
-                        win.Right - dwm.Right,
-                        win.Bottom - dwm.Bottom
-                    );
-                }
-            }
-            return new WindowFrameMargins(0, 0, 0, 0);
-        }
-
-        public bool SetWindowPosition(long hwnd, WindowRect win32Rect)
-        {
-            if (FailSetWindowPosition) return false;
-            if (Windows.TryGetValue(hwnd, out var w))
-            {
-                w.WindowBounds = win32Rect;
-                AppliedPositions[hwnd] = win32Rect;
-                return true;
-            }
-            return false;
-        }
-
-        public int GetLastOsError() => LastOsError;
-
-        public WindowDiagnostics GetWindowDiagnostics(long hwnd)
-        {
-            if (Windows.TryGetValue(hwnd, out var w))
-            {
-                return new WindowDiagnostics
-                {
-                    ClassName = w.ClassName,
-                    Style = w.Style,
-                    ExStyle = w.ExStyle,
-                    RawWin32Rect = GetWindowBounds(hwnd),
-                    VisibleDwmRect = GetVisibleWindowBounds(hwnd),
-                    NormalPositionRect = GetWindowPlacement(hwnd).NormalPosition,
-                    FrameMargins = GetFrameMargins(hwnd)
-                };
-            }
-            return new WindowDiagnostics();
-        }
-    }
-
     public class WindowRestorerTests
     {
         [Fact]
@@ -253,7 +57,6 @@ namespace WinStasis.Tests
         public void Pass2_TitleDrift_MatchesByProcessName()
         {
             var env = new FakeWindowingEnvironment();
-            // App mutated title after reboot and got a new HWND
             env.Windows[2002] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 2002,
@@ -270,7 +73,7 @@ namespace WinStasis.Tests
                     new WindowRecord
                     {
                         TargetId = 1,
-                        Hwnd = 9999, // stale HWND
+                        Hwnd = 9999,
                         ProcessName = "obsidian",
                         WindowTitle = "Welcome - Obsidian",
                         X = 150,
@@ -294,15 +97,13 @@ namespace WinStasis.Tests
         public void Pass2_IgnoresFloatingToolWindows_AndBindsToMainApplicationWindow()
         {
             var env = new FakeWindowingEnvironment();
-            // App has an internal auxiliary window titled "Floating Window"
             env.Windows[3001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 3001,
                 ProcessName = "RemoteDesktopManager",
                 Title = "Floating Window",
-                IsApp = false // Tool window
+                IsApp = false
             };
-            // And its main application window
             env.Windows[3002] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 3002,
@@ -319,9 +120,9 @@ namespace WinStasis.Tests
                     new WindowRecord
                     {
                         TargetId = 1,
-                        Hwnd = 8888, // stale HWND
+                        Hwnd = 8888,
                         ProcessName = "RemoteDesktopManager",
-                        WindowTitle = "Remote Desktop Manager 2026.1", // drifted title
+                        WindowTitle = "Remote Desktop Manager 2026.1",
                         X = 0,
                         Y = 0,
                         Width = 1600,
@@ -334,9 +135,7 @@ namespace WinStasis.Tests
             var restorer = new WindowRestorer(env);
             restorer.Restore(profile);
 
-            // Must NOT claim the tool window 3001
             Assert.False(env.AppliedPlacements.ContainsKey(3001));
-            // Must claim the real application window 3002
             Assert.True(env.AppliedPlacements.ContainsKey(3002));
             Assert.Equal(1600, env.AppliedPlacements[3002].NormalPosition.Width);
         }
@@ -372,7 +171,7 @@ namespace WinStasis.Tests
                         Y = 200,
                         Width = 1200,
                         Height = 800,
-                        ShowCmd = 2 // Saved minimized
+                        ShowCmd = 2
                     }
                 }
             };
@@ -391,7 +190,6 @@ namespace WinStasis.Tests
         public void Restore_LegacyCorruptedMinimizedRecord_PreservesLiveNormalPosition()
         {
             var env = new FakeWindowingEnvironment();
-            // App was started minimized; OS holds its valid normal restored rect
             env.Windows[5001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 5001,
@@ -400,11 +198,10 @@ namespace WinStasis.Tests
                 Placement = new WindowPlacement
                 {
                     ShowCmd = 2,
-                    NormalPosition = new WindowRect(100, 100, 1300, 900) // 1200x800
+                    NormalPosition = new WindowRect(100, 100, 1300, 900)
                 }
             };
 
-            // Legacy pre-fix profile containing corrupted minimized placeholder rect (-32000, 160x28)
             var profile = new SessionProfile
             {
                 ProfileName = "test",
@@ -430,7 +227,6 @@ namespace WinStasis.Tests
 
             Assert.True(env.AppliedPlacements.ContainsKey(5001));
             Assert.Equal(2, env.AppliedPlacements[5001].ShowCmd);
-            // NormalPosition must NOT be crushed into a 160x28 box; it should preserve the live 1200x800 size
             Assert.Equal(1200, env.AppliedPlacements[5001].NormalPosition.Width);
             Assert.Equal(800, env.AppliedPlacements[5001].NormalPosition.Height);
         }
@@ -472,8 +268,7 @@ namespace WinStasis.Tests
             };
 
             var restorer = new WindowRestorer(env);
-            // Restore with target ID specified: ADR-0004 specifies ShowCmd 2 is overridden to 1
-            restorer.Restore(profile, targetId: 1);
+            restorer.Restore(profile, new RestoreOptions(TargetId: 1));
 
             Assert.True(env.AppliedPlacements.ContainsKey(6001));
             Assert.Equal(1, env.AppliedPlacements[6001].ShowCmd);
@@ -483,13 +278,12 @@ namespace WinStasis.Tests
         public void Pass1_RejectsHwnd_WhenWindowIsNotAppWindow()
         {
             var env = new FakeWindowingEnvironment();
-            // Window exists with same process name and same HWND, but is a non-app tool/overlay window
             env.Windows[7001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 7001,
                 ProcessName = "max",
                 Title = "Floating Window",
-                IsApp = false // E.g. push-to-talk volume pill overlay
+                IsApp = false
             };
 
             var profile = new SessionProfile
@@ -500,7 +294,7 @@ namespace WinStasis.Tests
                     new WindowRecord
                     {
                         TargetId = 1,
-                        Hwnd = 7001, // Points to the non-app window handle
+                        Hwnd = 7001,
                         ProcessName = "max",
                         WindowTitle = "Brain MAX",
                         X = 100,
@@ -515,7 +309,6 @@ namespace WinStasis.Tests
             var restorer = new WindowRestorer(env);
             restorer.Restore(profile);
 
-            // Pass 1 must NOT claim 7001 because it is not an application window
             Assert.False(env.AppliedPlacements.ContainsKey(7001));
         }
 
@@ -523,7 +316,6 @@ namespace WinStasis.Tests
         public void Restore_IgnoresLegacyAuxiliaryWidgetRecords()
         {
             var env = new FakeWindowingEnvironment();
-            // A legitimate running app window
             env.Windows[7002] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 7002,
@@ -531,7 +323,6 @@ namespace WinStasis.Tests
                 Title = "Brain MAX",
                 IsApp = true
             };
-            // An auxiliary tool/overlay window running alongside it
             env.Windows[7001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 7001,
@@ -540,7 +331,6 @@ namespace WinStasis.Tests
                 IsApp = false
             };
 
-            // Legacy profile containing both the main application record and the auxiliary floating pill record
             var profile = new SessionProfile
             {
                 ProfileName = "test",
@@ -576,9 +366,7 @@ namespace WinStasis.Tests
             var restorer = new WindowRestorer(env);
             restorer.Restore(profile);
 
-            // Main app 7002 is restored successfully
             Assert.True(env.AppliedPlacements.ContainsKey(7002));
-            // Auxiliary tool/overlay 7001 is NEVER touched or placed
             Assert.False(env.AppliedPlacements.ContainsKey(7001));
         }
 
@@ -586,7 +374,6 @@ namespace WinStasis.Tests
         public void Pass2_ExclusiveAllocation_EnforcesOneToOneHandleAssignment()
         {
             var env = new FakeWindowingEnvironment();
-            // Two open windows of same process
             env.Windows[8001] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 8001,
@@ -610,7 +397,7 @@ namespace WinStasis.Tests
                     new WindowRecord
                     {
                         TargetId = 1,
-                        Hwnd = 9001, // Stale HWND
+                        Hwnd = 9001,
                         ProcessName = "code",
                         WindowTitle = "OldTitle1 - VS Code",
                         X = 0,
@@ -622,7 +409,7 @@ namespace WinStasis.Tests
                     new WindowRecord
                     {
                         TargetId = 2,
-                        Hwnd = 9002, // Stale HWND
+                        Hwnd = 9002,
                         ProcessName = "code",
                         WindowTitle = "OldTitle2 - VS Code",
                         X = 800,
@@ -635,9 +422,10 @@ namespace WinStasis.Tests
             };
 
             var restorer = new WindowRestorer(env);
-            restorer.Restore(profile);
 
-            // Both windows must be claimed, and both must receive distinct handles
+            // Best-effort opt-in assigns distinct handles 1-to-1 even without title/tab/desktop signals.
+            restorer.Restore(profile, new RestoreOptions(BestEffort: true));
+
             Assert.True(env.AppliedPlacements.ContainsKey(8001));
             Assert.True(env.AppliedPlacements.ContainsKey(8002));
             Assert.Equal(2, env.AppliedPlacements.Count);
@@ -701,8 +489,7 @@ namespace WinStasis.Tests
         [Fact]
         public void Restore_AdjacentSnappedWindows_AlignVisibleBordersFlush_WithZeroOverlap()
         {
-            var env = new FakeWindowingEnvironment();
-            env.WorkArea = new WindowRect(0, 0, 1920, 1040);
+            var env = new FakeWindowingEnvironment { WorkArea = new WindowRect(0, 0, 1920, 1040) };
 
             env.Windows[9201] = new FakeWindowingEnvironment.WindowState
             {
@@ -776,8 +563,7 @@ namespace WinStasis.Tests
         [Fact]
         public void Restore_EndToEnd_SnappedUltrawideWindow_RestoresActiveColumn_NotStaleNormalPosition()
         {
-            var env = new FakeWindowingEnvironment();
-            env.WorkArea = new WindowRect(0, 0, 5120, 1400);
+            var env = new FakeWindowingEnvironment { WorkArea = new WindowRect(0, 0, 5120, 1400) };
 
             env.Windows[9301] = new FakeWindowingEnvironment.WindowState
             {
@@ -794,9 +580,8 @@ namespace WinStasis.Tests
             };
 
             var capturer = new WindowCapturer(env);
-            var profile = capturer.Capture("ultrawide");
+            var profile = capturer.Capture("ultrawide").Profile;
 
-            // Simulate window moved away
             env.Windows[9301].VisibleBounds = new WindowRect(100, 100, 900, 700);
             env.Windows[9301].WindowBounds = new WindowRect(93, 100, 907, 707);
 
@@ -815,8 +600,7 @@ namespace WinStasis.Tests
         [Fact]
         public void Restore_UltrawideScreenCoordinates_ClampsWithinSmallerMonitorWorkArea()
         {
-            var env = new FakeWindowingEnvironment();
-            env.WorkArea = new WindowRect(0, 0, 1920, 1040);
+            var env = new FakeWindowingEnvironment { WorkArea = new WindowRect(0, 0, 1920, 1040) };
 
             env.Windows[9401] = new FakeWindowingEnvironment.WindowState
             {
@@ -900,17 +684,10 @@ namespace WinStasis.Tests
             };
 
             var restorer = new WindowRestorer(env);
-            var originalOut = Console.Out;
-            using var sw = new System.IO.StringWriter();
-            try
-            {
-                Console.SetOut(sw);
-                restorer.Restore(profile, verbose: true);
-            }
-            finally
-            {
-                Console.SetOut(originalOut);
-            }
+            RestoreReport report = restorer.Restore(profile, new RestoreOptions(Verbose: true));
+
+            using var sw = new StringWriter();
+            new CliRenderer(sw).RenderRestoreReport(report, verbose: true);
 
             string output = sw.ToString();
             Assert.Contains("Match: Pass 1", output);
@@ -959,7 +736,7 @@ namespace WinStasis.Tests
             };
 
             var restorer = new WindowRestorer(env);
-            restorer.Restore(profile, targetId: 1);
+            restorer.Restore(profile, new RestoreOptions(TargetId: 1));
 
             Assert.True(env.AppliedPlacements.ContainsKey(9601));
             Assert.Equal(1, env.AppliedPlacements[9601].ShowCmd);
@@ -973,7 +750,7 @@ namespace WinStasis.Tests
             var env = new FakeWindowingEnvironment
             {
                 FailSetWindowPosition = true,
-                LastOsError = 5 // ERROR_ACCESS_DENIED (UIPI)
+                LastOsError = 5
             };
 
             env.Windows[9701] = new FakeWindowingEnvironment.WindowState
@@ -1010,19 +787,13 @@ namespace WinStasis.Tests
             };
 
             var restorer = new WindowRestorer(env);
-            var originalOut = Console.Out;
-            using var sw = new System.IO.StringWriter();
-            try
-            {
-                Console.SetOut(sw);
-                restorer.Restore(profile, verbose: true);
-            }
-            finally
-            {
-                Console.SetOut(originalOut);
-            }
+            RestoreReport report = restorer.Restore(profile, new RestoreOptions(Verbose: true));
+
+            using var sw = new StringWriter();
+            new CliRenderer(sw).RenderRestoreReport(report, verbose: true);
 
             string output = sw.ToString();
+            Assert.Equal(1, report.FailedCount);
             Assert.Contains("[Failed]    [01] elevatedapp.exe", output);
             Assert.Contains("SetWindowPosition failed (Win32Error=5)", output);
             Assert.Contains("Post-Restore Bounds:", output);
@@ -1032,7 +803,6 @@ namespace WinStasis.Tests
         public void Restore_LegacyProfileContainingClickThroughOverlay_SkipsOverlayWithoutMutation()
         {
             var env = new FakeWindowingEnvironment();
-            // Live SuperWhisper mini-bar rejected by WindowClassifier (IsApp = false)
             env.Windows[9801] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 9801,
@@ -1047,7 +817,6 @@ namespace WinStasis.Tests
                 }
             };
 
-            // Legacy profile saved prior to ADR-0014 containing the mini-bar record
             var profile = new SessionProfile
             {
                 ProfileName = "legacy-superwhisper",
@@ -1072,9 +841,123 @@ namespace WinStasis.Tests
             var restorer = new WindowRestorer(env);
             restorer.Restore(profile);
 
-            // Overlay must never be claimed or moved even when HWND and InstanceToken match
             Assert.False(env.AppliedPlacements.ContainsKey(9801));
             Assert.False(env.AppliedPositions.ContainsKey(9801));
+        }
+
+        [Fact]
+        public void RestorePlanner_TargetFlag_MatchesFullCohortBeforeFilteringTarget_PreventsSiblingTheft()
+        {
+            var env = new FakeWindowingEnvironment();
+            Guid desk1 = Guid.NewGuid();
+            Guid desk2 = Guid.NewGuid();
+
+            // Target 1 (ProjectA) is closed; Target 2 (ProjectB) is open on Desk 2.
+            // Without full-cohort matching before --target 1 filtering, --target 1 sees only ProjectB and steals it onto Desk 1!
+            var profile = new SessionProfile
+            {
+                ProfileName = "target-cohort",
+                Windows = new[]
+                {
+                    new WindowRecord
+                    {
+                        TargetId = 1,
+                        Hwnd = 101,
+                        InstanceToken = 1001,
+                        ProcessName = "Antigravity",
+                        WindowTitle = "README.md - ProjectA - Antigravity",
+                        DesktopId = desk1,
+                        X = 0,
+                        Y = 0,
+                        Width = 1000,
+                        Height = 800,
+                        ShowCmd = 1
+                    },
+                    new WindowRecord
+                    {
+                        TargetId = 2,
+                        Hwnd = 102,
+                        InstanceToken = 1002,
+                        ProcessName = "Antigravity",
+                        WindowTitle = "Program.cs - ProjectB - Antigravity",
+                        DesktopId = desk2,
+                        X = 100,
+                        Y = 100,
+                        Width = 1000,
+                        Height = 800,
+                        ShowCmd = 1
+                    }
+                }
+            };
+
+            env.Windows[202] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 202,
+                InstanceToken = 1002,
+                ProcessName = "Antigravity",
+                Title = "Program.cs - ProjectB - Antigravity",
+                DesktopId = desk2
+            };
+
+            var restorer = new WindowRestorer(env);
+            RestorePlan plan = restorer.Plan(profile, new RestoreOptions(TargetId: 1, BestEffort: true));
+
+            Assert.Single(plan.Items);
+            Assert.Equal(1, plan.Items[0].Record.TargetId);
+            Assert.Null(plan.Items[0].MatchedWindow);
+            Assert.Equal(MatchTier.Unmatched, plan.Items[0].Decision.Tier);
+        }
+
+        [Fact]
+        public void RestoreExecutor_DryRun_PerformsZeroOsMutationsAndZeroTokenStamps()
+        {
+            var env = new FakeWindowingEnvironment();
+            env.Windows[5001] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 5001,
+                ProcessName = "Antigravity",
+                Title = "Program.cs - WinStasis - Antigravity",
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 800, 600) }
+            };
+
+            var profile = new SessionProfile
+            {
+                ProfileName = "dry-run-test",
+                Windows = new[]
+                {
+                    new WindowRecord
+                    {
+                        TargetId = 1,
+                        InstanceToken = 777777,
+                        ProcessName = "Antigravity",
+                        WindowTitle = "Program.cs - WinStasis - Antigravity",
+                        X = 100,
+                        Y = 100,
+                        Width = 1200,
+                        Height = 900,
+                        ShowCmd = 1
+                    }
+                }
+            };
+
+            var options = new RestoreOptions(DryRun: true, IgnoreTokens: true, Verbose: true);
+            var restorer = new WindowRestorer(env);
+            RestorePlan plan = restorer.Plan(profile, options);
+            RestoreReport report = new RestoreExecutor(env).Execute(plan, options);
+
+            using var sw = new StringWriter();
+            new CliRenderer(sw).RenderDryRunPlan(plan, verbose: true);
+            string output = sw.ToString();
+
+            Assert.Empty(env.ApplyCommands);
+            Assert.Empty(env.AppliedPlacements);
+            Assert.Empty(env.AppliedPositions);
+            Assert.Empty(env.StampedTokens);
+            Assert.Equal(0L, env.Windows[5001].InstanceToken);
+            Assert.False(report.Outcomes.Single().Executed);
+            Assert.Contains("[Dry-Run]", output);
+            Assert.Contains("[Would Restore]", output);
+            Assert.Contains("Zero windows modified", output);
         }
     }
 }

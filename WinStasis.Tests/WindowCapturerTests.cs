@@ -1,6 +1,7 @@
 using System;
-using System.Linq;
+using System.IO;
 using WinStasis;
+using WinStasis.Cli;
 using WinStasis.Models;
 using Xunit;
 
@@ -27,7 +28,7 @@ namespace WinStasis.Tests
             };
 
             var capturer = new WindowCapturer(env);
-            var profile = capturer.Capture("test", verbose: false);
+            var profile = capturer.Capture("test", verbose: false).Profile;
 
             Assert.Single(profile.Windows);
             var win = profile.Windows[0];
@@ -50,14 +51,14 @@ namespace WinStasis.Tests
                 ProcessName = "chrome",
                 Placement = new WindowPlacement
                 {
-                    ShowCmd = 2, // Minimized
+                    ShowCmd = 2,
                     NormalPosition = new WindowRect(150, 150, 1150, 850)
                 },
                 WindowBounds = new WindowRect(-32000, -32000, -31840, -31970)
             };
 
             var capturer = new WindowCapturer(env);
-            var profile = capturer.Capture("test", verbose: false);
+            var profile = capturer.Capture("test", verbose: false).Profile;
 
             Assert.Single(profile.Windows);
             var win = profile.Windows[0];
@@ -80,14 +81,14 @@ namespace WinStasis.Tests
                 ProcessName = "WindowsTerminal",
                 Placement = new WindowPlacement
                 {
-                    ShowCmd = 3, // Maximized
+                    ShowCmd = 3,
                     NormalPosition = new WindowRect(200, 200, 1200, 800)
                 },
                 WindowBounds = new WindowRect(-8, -8, 1928, 1088)
             };
 
             var capturer = new WindowCapturer(env);
-            var profile = capturer.Capture("test", verbose: false);
+            var profile = capturer.Capture("test", verbose: false).Profile;
 
             Assert.Single(profile.Windows);
             var win = profile.Windows[0];
@@ -105,12 +106,7 @@ namespace WinStasis.Tests
             var mon1Work = new WindowRect(0, 0, 1920, 1080);
             var mon2Work = new WindowRect(1920, 0, 3840, 1080);
 
-            // Active monitor for window is Mon 1, but normal position was on Mon 2
-            env.WorkAreaLookup = rect =>
-            {
-                if (rect.Left >= 1920) return mon2Work;
-                return mon1Work;
-            };
+            env.WorkAreaLookup = rect => rect.Left >= 1920 ? mon2Work : mon1Work;
 
             env.Windows[400] = new FakeWindowingEnvironment.WindowState
             {
@@ -119,21 +115,20 @@ namespace WinStasis.Tests
                 ProcessName = "Discord",
                 Placement = new WindowPlacement
                 {
-                    ShowCmd = 3, // Maximized
-                    NormalPosition = new WindowRect(2020, 100, 2820, 700) // On Mon 2, 800x600, offset (100, 100)
+                    ShowCmd = 3,
+                    NormalPosition = new WindowRect(2020, 100, 2820, 700)
                 },
-                WindowBounds = new WindowRect(-8, -8, 1928, 1088) // Maximized on Mon 1
+                WindowBounds = new WindowRect(-8, -8, 1928, 1088)
             };
 
             var capturer = new WindowCapturer(env);
-            var profile = capturer.Capture("test", verbose: false);
+            var profile = capturer.Capture("test", verbose: false).Profile;
 
             Assert.Single(profile.Windows);
             var win = profile.Windows[0];
             Assert.Equal(3, win.ShowCmd);
             Assert.Equal(800, win.Width);
             Assert.Equal(600, win.Height);
-            // Translated offset from Mon 2 (100, 100) to Mon 1 (0 + 100, 0 + 100)
             Assert.Equal(100, win.X);
             Assert.Equal(100, win.Y);
         }
@@ -145,7 +140,7 @@ namespace WinStasis.Tests
             env.Windows[501] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 501,
-                Title = "   ", // Whitespace title
+                Title = "   ",
                 ProcessName = "EmptyApp",
                 Placement = new WindowPlacement
                 {
@@ -163,11 +158,11 @@ namespace WinStasis.Tests
                     ShowCmd = 1,
                     NormalPosition = new WindowRect(100, 100, 100, 100)
                 },
-                VisibleBounds = new WindowRect(100, 100, 100, 100) // Width = 0, Height = 0
+                VisibleBounds = new WindowRect(100, 100, 100, 100)
             };
 
             var capturer = new WindowCapturer(env);
-            var profile = capturer.Capture("test", verbose: true);
+            var profile = capturer.Capture("test", verbose: true).Profile;
 
             Assert.Empty(profile.Windows);
         }
@@ -191,24 +186,17 @@ namespace WinStasis.Tests
             };
 
             var capturer = new WindowCapturer(env);
-            var originalOut = Console.Out;
-            using var sw = new System.IO.StringWriter();
-            SessionProfile profile;
-            try
-            {
-                Console.SetOut(sw);
-                profile = capturer.Capture("token-test", verbose: true);
-            }
-            finally
-            {
-                Console.SetOut(originalOut);
-            }
+            CaptureResult result = capturer.Capture("token-test", verbose: true);
 
+            using var sw = new StringWriter();
+            new CliRenderer(sw).RenderCapture(result, "token-test.json", verbose: true);
+
+            var profile = result.Profile;
             Assert.Single(profile.Windows);
             var win = profile.Windows[0];
 
             Assert.NotEqual(0L, win.InstanceToken);
-            Assert.Equal(win.InstanceToken, env.GetWindowInstanceToken(601));
+            Assert.Equal(win.InstanceToken, env.StampedTokens[601]);
             Assert.Equal(new[] { "Tab 1", "Tab 2" }, win.Tabs);
 
             string output = sw.ToString();

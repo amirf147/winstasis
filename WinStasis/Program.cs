@@ -1,92 +1,130 @@
 using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Text.Json;
-using System.IO;
 using System.Linq;
-using WinStasis.Models;
-using WinStasis.Storage;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using WinStasis.Adapters;
+using WinStasis.Cli;
+using WinStasis.Interfaces;
+using WinStasis.Restore;
+using WinStasis.Storage;
 
 namespace WinStasis
 {
-    class Program
+    internal static class Program
     {
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
-        // =====================================================================
-        // CLI ENTRY POINT
-        // =====================================================================
-        [STAThread] // <-- THIS IS CRITICAL FOR THE VIRTUAL DESKTOP COM LIBRARY
-        static void Main(string[] args)
+        [STAThread] // Required for Virtual Desktop and UI Automation COM calls.
+        private static int Main(string[] args)
         {
             SetProcessDpiAwarenessContext((IntPtr)(-4));
-            if (args.Length == 0)
+
+            if (args.Length == 0 ||
+                args[0].Equals("--help", StringComparison.OrdinalIgnoreCase) ||
+                args[0].Equals("-h", StringComparison.OrdinalIgnoreCase))
             {
                 ShowHelp();
-                return;
+                return 0;
             }
 
+            if (args[0].Equals("--version", StringComparison.OrdinalIgnoreCase))
+            {
+                string version = Assembly.GetExecutingAssembly()
+                    .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+                    ?? Assembly.GetExecutingAssembly().GetName().Version?.ToString()
+                    ?? "unknown";
+                Console.WriteLine($"winst {version}");
+                return 0;
+            }
+
+            IProfileStore profileStore = new FileProfileStore();
+            var renderer = new CliRenderer(Console.Out);
             string command = args[0].ToLowerInvariant();
 
-            switch (command)
+            return command switch
             {
-                case "save":
-                    HandleSaveCommand(args);
-                    break;
-                case "list":
-                    HandleListCommand(args);
-                    break;
-                case "restore":
-                    HandleRestoreCommand(args);
-                    break;
-                default:
-                    Console.WriteLine($"Unknown command: {command}");
-                    ShowHelp();
-                    break;
-            }
+                "save" => HandleSaveCommand(args, profileStore, renderer),
+                "list" => HandleListCommand(args, profileStore, renderer),
+                "restore" => HandleRestoreCommand(args, profileStore, renderer),
+                _ => UnknownCommand(command)
+            };
+        }
+
+        private static int UnknownCommand(string command)
+        {
+            Console.WriteLine($"Unknown command: {command}");
+            ShowHelp();
+            return 1;
         }
 
         private static void ShowHelp()
         {
-            Console.WriteLine("🪟 winst - Window State Manager\n");
+            Console.WriteLine("winst - Window State Manager\n");
             Console.WriteLine("Usage:");
-            Console.WriteLine("  winst save <profile> [--force|-f] [--verbose|-v]      Save the current window layout to a profile.");
-            Console.WriteLine("  winst list <profile>                                  List all windows saved in a profile with their Target IDs.");
-            Console.WriteLine("  winst restore <profile> [--verbose|-v]                Restore all windows in a profile.");
-            Console.WriteLine("  winst restore <profile> [--target|-t X] [--verbose|-v] Restore only the window with Target ID 'X'.");
+            Console.WriteLine("  winst save <profile> [--force|-f] [--verbose|-v]");
+            Console.WriteLine("  winst list <profile>");
+            Console.WriteLine("  winst restore <profile> [--target|-t X] [--dry-run|-n] [--ignore-tokens] [--best-effort] [--verbose|-v]");
         }
 
-        // =====================================================================
-        // COMMAND HANDLERS
-        // =====================================================================
-        private static void HandleSaveCommand(string[] args)
+        private static int HandleSaveCommand(string[] args, IProfileStore profileStore, CliRenderer renderer)
         {
             if (args.Length < 2)
             {
                 Console.WriteLine("Error: Please provide a profile name. (e.g., 'winst save coding')");
-                return;
+                return 1;
             }
 
             string profileName = args[1];
-            bool force = args.Skip(2).Any(a => a.Equals("--force", StringComparison.OrdinalIgnoreCase) || a.Equals("-f", StringComparison.OrdinalIgnoreCase));
-            bool verbose = args.Skip(2).Any(a => a.Equals("--verbose", StringComparison.OrdinalIgnoreCase) || a.Equals("-v", StringComparison.OrdinalIgnoreCase));
+            if (!profileStore.IsValidProfileName(profileName, out string? nameError))
+            {
+                Console.WriteLine($"Error: {nameError}");
+                return 1;
+            }
 
-            ProfileManager.EnsureDirectoryExists();
+            bool force = false;
+            bool verbose = false;
 
-            if (!force && ProfileManager.ProfileExists(profileName))
+            foreach (string arg in args.Skip(2))
+            {
+                if (arg.Equals("--force", StringComparison.OrdinalIgnoreCase) || arg.Equals("-f", StringComparison.OrdinalIgnoreCase))
+                {
+                    force = true;
+                }
+                else if (arg.Equals("--verbose", StringComparison.OrdinalIgnoreCase) || arg.Equals("-v", StringComparison.OrdinalIgnoreCase))
+                {
+                    verbose = true;
+                }
+                else
+                {
+                    Console.WriteLine($"Error: Unknown flag '{arg}' for save command.");
+                    return 1;
+                }
+            }
+
+            if (!force && profileStore.Exists(profileName))
             {
                 Console.Write($"Profile '{profileName}' already exists. Overwrite? (y/n): ");
-                var key = Console.ReadKey().KeyChar;
-                Console.WriteLine();
-                if (key != 'y' && key != 'Y')
+                bool confirmed;
+                if (Console.IsInputRedirected)
+                {
+                    string? line = Console.ReadLine();
+                    confirmed = !string.IsNullOrEmpty(line) &&
+                        (line.Trim().Equals("y", StringComparison.OrdinalIgnoreCase) ||
+                         line.Trim().Equals("yes", StringComparison.OrdinalIgnoreCase));
+                }
+                else
+                {
+                    char key = Console.ReadKey().KeyChar;
+                    Console.WriteLine();
+                    confirmed = key == 'y' || key == 'Y';
+                }
+
+                if (!confirmed)
                 {
                     Console.WriteLine("Save aborted.");
-                    return;
+                    return 1;
                 }
             }
 
@@ -94,92 +132,75 @@ namespace WinStasis
 
             var env = new WindowsEnvironmentAdapter();
             var capturer = new WindowCapturer(env);
-            SessionProfile profile = capturer.Capture(profileName, verbose);
+            CaptureResult result = capturer.Capture(profileName, verbose);
 
-            string json = JsonSerializer.Serialize(profile, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(ProfileManager.GetFilePath(profileName), json);
-
-            Console.WriteLine($"Successfully saved {profile.Windows.Length} windows to profile '{profileName}'.");
-            Console.WriteLine($"Storage Location: {ProfileManager.GetFilePath(profileName)}");
+            profileStore.Save(result.Profile);
+            renderer.RenderCapture(result, profileStore.GetFilePath(profileName), verbose);
+            return 0;
         }
 
-        private static void HandleListCommand(string[] args)
+        private static int HandleListCommand(string[] args, IProfileStore profileStore, CliRenderer renderer)
         {
             if (args.Length < 2)
             {
                 Console.WriteLine("Error: Please provide a profile name. (e.g., 'winst list coding')");
-                return;
+                return 1;
             }
 
             string profileName = args[1];
-            if (!ProfileManager.ProfileExists(profileName))
+            ProfileLoadResult load = profileStore.Load(profileName);
+            if (!load.Success || load.Profile == null)
             {
-                Console.WriteLine($"Error: Profile '{profileName}' not found.");
-                return;
-            }
-
-            string json = File.ReadAllText(ProfileManager.GetFilePath(profileName));
-            var profile = JsonSerializer.Deserialize<SessionProfile>(json);
-
-            if (profile == null || profile.Windows.Length == 0)
-            {
-                Console.WriteLine($"Profile '{profileName}' is empty.");
-                return;
+                Console.WriteLine($"Error: {load.ErrorMessage}");
+                return 1;
             }
 
             var env = new WindowsEnvironmentAdapter();
-
-            Console.WriteLine($"Profile: {profile.ProfileName} (Saved: {profile.CreatedAt})");
-            Console.WriteLine(new string('-', 80));
-
-            foreach (var win in profile.Windows)
-            {
-                string workspaceStr;
-
-                if (win.IsPinned)
-                {
-                    workspaceStr = "[WS: Pinned]";
-                }
-                else if (win.DesktopId != Guid.Empty)
-                {
-                    int deskNum = env.GetDesktopNumber(win.DesktopId);
-                    workspaceStr = deskNum > 0 ? $"[WS: Desk {deskNum}]" : $"[WS: {win.DesktopId.ToString().Substring(0, 8)}...]";
-                }
-                else
-                {
-                    workspaceStr = "[WS: Global]";
-                }
-
-                Console.WriteLine($"[{win.TargetId:D2}] {workspaceStr,-14} {win.ProcessName}.exe - \"{win.WindowTitle}\"");
-            }
-            Console.WriteLine(new string('-', 80));
+            renderer.RenderList(load.Profile, env.GetDesktopNumbers());
+            return 0;
         }
 
-        private static void HandleRestoreCommand(string[] args)
+        private static int HandleRestoreCommand(string[] args, IProfileStore profileStore, CliRenderer renderer)
         {
             if (args.Length < 2)
             {
                 Console.WriteLine("Error: Please provide a profile name. (e.g., 'winst restore coding')");
-                return;
+                return 1;
             }
 
             string profileName = args[1];
-            if (!ProfileManager.ProfileExists(profileName))
+            ProfileLoadResult load = profileStore.Load(profileName);
+            if (!load.Success || load.Profile == null)
             {
-                Console.WriteLine($"Error: Profile '{profileName}' not found.");
-                return;
+                Console.WriteLine($"Error: {load.ErrorMessage}");
+                return 1;
             }
 
             bool verbose = false;
+            bool dryRun = false;
+            bool ignoreTokens = false;
+            bool bestEffort = false;
             int? targetId = null;
 
-            var remainingArgs = args.Skip(2).ToArray();
+            string[] remainingArgs = args.Skip(2).ToArray();
             for (int i = 0; i < remainingArgs.Length; i++)
             {
                 string arg = remainingArgs[i];
                 if (arg.Equals("--verbose", StringComparison.OrdinalIgnoreCase) || arg.Equals("-v", StringComparison.OrdinalIgnoreCase))
                 {
                     verbose = true;
+                }
+                else if (arg.Equals("--dry-run", StringComparison.OrdinalIgnoreCase) || arg.Equals("-n", StringComparison.OrdinalIgnoreCase))
+                {
+                    dryRun = true;
+                }
+                else if (arg.Equals("--ignore-tokens", StringComparison.OrdinalIgnoreCase))
+                {
+                    ignoreTokens = true;
+                }
+                else if (arg.Equals("--best-effort", StringComparison.OrdinalIgnoreCase))
+                {
+                    bestEffort = true;
                 }
                 else if (arg.Equals("--target", StringComparison.OrdinalIgnoreCase) || arg.Equals("-t", StringComparison.OrdinalIgnoreCase))
                 {
@@ -191,23 +212,38 @@ namespace WinStasis
                     else
                     {
                         Console.WriteLine("Error: Invalid target ID. Please provide a valid number.");
-                        return;
+                        return 1;
                     }
+                }
+                else
+                {
+                    Console.WriteLine($"Error: Unknown flag '{arg}' for restore command.");
+                    return 1;
                 }
             }
 
-            string json = File.ReadAllText(ProfileManager.GetFilePath(profileName));
-            var profile = JsonSerializer.Deserialize<SessionProfile>(json);
-
-            if (profile == null || profile.Windows.Length == 0)
-            {
-                Console.WriteLine($"Profile '{profileName}' is empty or corrupted.");
-                return;
-            }
+            var options = new RestoreOptions(
+                TargetId: targetId,
+                DryRun: dryRun,
+                IgnoreTokens: ignoreTokens,
+                BestEffort: bestEffort,
+                Verbose: verbose);
 
             var env = new WindowsEnvironmentAdapter();
             var restorer = new WindowRestorer(env);
-            restorer.Restore(profile, targetId, verbose);
+            RestorePlan plan = restorer.Plan(load.Profile, options);
+
+            if (dryRun)
+            {
+                renderer.RenderDryRunPlan(plan, verbose);
+                return plan.TargetNotFoundError ? 1 : 0;
+            }
+
+            var executor = new RestoreExecutor(env);
+            RestoreReport report = executor.Execute(plan, options);
+            renderer.RenderRestoreReport(report, verbose);
+
+            return plan.TargetNotFoundError || report.FailedCount > 0 ? 1 : 0;
         }
     }
 }
