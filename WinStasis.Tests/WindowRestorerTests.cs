@@ -959,5 +959,47 @@ namespace WinStasis.Tests
             Assert.Contains("[Would Restore]", output);
             Assert.Contains("Zero windows modified", output);
         }
+
+        [Fact]
+        public void RestorePlanner_DetectsDisplayTopologyDriftAndRecordsMonitorWorkArea()
+        {
+            var env = new FakeWindowingEnvironment { WorkArea = new WindowRect(0, 0, 1920, 1040) };
+            env.Displays.Add(new DisplayInfo
+            {
+                MonitorArea = new WindowRect(0, 0, 1920, 1080),
+                WorkArea = new WindowRect(0, 0, 1920, 1040),
+                DpiX = 96,
+                DpiY = 96,
+                IsPrimary = true
+            });
+            env.Windows[6101] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 6101,
+                ProcessName = "notepad",
+                Title = "Notes - Notepad",
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 800, 600) }
+            };
+
+            var profile = new SessionProfile
+            {
+                SchemaVersion = 3,
+                ProfileName = "dock-drift",
+                Displays = new[]
+                {
+                    new DisplayInfo { MonitorArea = new WindowRect(0, 0, 1920, 1080), WorkArea = new WindowRect(0, 0, 1920, 1040), DpiX = 96, DpiY = 96, IsPrimary = true },
+                    new DisplayInfo { MonitorArea = new WindowRect(1920, 0, 4480, 1440), WorkArea = new WindowRect(1920, 0, 4480, 1400), DpiX = 120, DpiY = 120, IsPrimary = false }
+                },
+                Windows = new[]
+                {
+                    new WindowRecord { TargetId = 1, Hwnd = 6101, ProcessName = "notepad", WindowTitle = "Notes - Notepad", X = 2100, Y = 100, Width = 1000, Height = 800, ShowCmd = 1 }
+                }
+            };
+
+            var plan = new WindowRestorer(env).Plan(profile, new RestoreOptions(DryRun: true));
+
+            Assert.True(plan.DisplayTopologyChanged);
+            Assert.Contains("saved 2 display(s), live 1 display(s)", plan.DisplayTopologyNote);
+            Assert.Equal(new WindowRect(0, 0, 1920, 1040), plan.Items[0].MonitorWorkArea);
+        }
     }
 }

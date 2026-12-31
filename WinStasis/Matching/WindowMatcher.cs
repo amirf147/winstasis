@@ -333,7 +333,7 @@ namespace WinStasis.Matching
                 // 3. Score Matrix & Allowed Mask Construction
                 double[,] scores = new double[m, k];
                 bool[,] allowed = new bool[m, k];
-                var candidateDecisions = new (MatchTier Tier, MatchConfidence Confidence, string Reason)[m, k];
+                var candidateDecisions = new (MatchTier Tier, MatchConfidence Confidence, string Reason, MatchScoreBreakdown Breakdown)[m, k];
 
                 for (int i = 0; i < m; i++)
                 {
@@ -436,11 +436,25 @@ namespace WinStasis.Matching
                         // Tier 5: Contextual Geometry Similarity (0..50.0)
                         double geomScore = geomScores[j];
 
-                        // Tier 6: Relative Z-Order Alignment (0..5.0)
+                        // Tier 6: Relative Z-Order Alignment (0..5.0) + non-gating ClassName tie-break (+8.0)
                         double orderSim = 5.0 * (1.0 - Math.Abs((double)i / Math.Max(1, m) - (double)j / Math.Max(1, k)));
+                        bool classMatched =
+                            !string.IsNullOrEmpty(r.Record.ClassName) &&
+                            !string.IsNullOrEmpty(w.Live.ClassName) &&
+                            string.Equals(r.Record.ClassName, w.Live.ClassName, StringComparison.OrdinalIgnoreCase);
+                        double classTieBreak = classMatched ? 8.0 : 0.0;
 
-                        double totalScore = titleScore + anchorScore + tabScore + desktopScore + geomScore + orderSim;
+                        double totalScore = titleScore + anchorScore + tabScore + desktopScore + geomScore + orderSim + classTieBreak;
                         scores[i, j] = Math.Max(0.0, totalScore);
+
+                        var breakdown = new MatchScoreBreakdown(
+                            Title: titleScore,
+                            Anchor: anchorScore,
+                            Tab: tabScore,
+                            Desktop: desktopScore,
+                            Geometry: geomScore,
+                            Order: orderSim + classTieBreak,
+                            ClassMatched: classMatched);
 
                         bool hasIdentityOrDesktopSignal =
                             titleScore > 0.0 ||
@@ -452,35 +466,35 @@ namespace WinStasis.Matching
 
                         if (titleScore >= 100000.0)
                         {
-                            candidateDecisions[i, j] = (MatchTier.ExactTitle, MatchConfidence.High, "Pass 2 (Bipartite: Exact Title)");
+                            candidateDecisions[i, j] = (MatchTier.ExactTitle, MatchConfidence.High, "Pass 2 (Bipartite: Exact Title)", breakdown);
                         }
                         else if (isUniqueAnchor)
                         {
-                            candidateDecisions[i, j] = (MatchTier.WorkspaceAnchor, MatchConfidence.High, "Pass 2 (Bipartite: Workspace Anchor)");
+                            candidateDecisions[i, j] = (MatchTier.WorkspaceAnchor, MatchConfidence.High, "Pass 2 (Bipartite: Workspace Anchor)", breakdown);
                         }
                         else if (tabScore > 0.0 && tabScore >= anchorScore)
                         {
-                            candidateDecisions[i, j] = (MatchTier.TabOverlap, MatchConfidence.High, "Pass 2 (Bipartite: Tab Overlap)");
+                            candidateDecisions[i, j] = (MatchTier.TabOverlap, MatchConfidence.High, "Pass 2 (Bipartite: Tab Overlap)", breakdown);
                         }
                         else if (anchorScore > 0.0)
                         {
-                            candidateDecisions[i, j] = (MatchTier.CaptionOverlap, MatchConfidence.Medium, "Pass 2 (Bipartite: Caption Overlap)");
+                            candidateDecisions[i, j] = (MatchTier.CaptionOverlap, MatchConfidence.Medium, "Pass 2 (Bipartite: Caption Overlap)", breakdown);
                         }
                         else if (desktopScore > 0.0)
                         {
-                            candidateDecisions[i, j] = (MatchTier.DesktopAffinity, MatchConfidence.Medium, "Pass 2 (Bipartite: Desktop Affinity)");
+                            candidateDecisions[i, j] = (MatchTier.DesktopAffinity, MatchConfidence.Medium, "Pass 2 (Bipartite: Desktop Affinity)", breakdown);
                         }
                         else if (!isMultiInstance)
                         {
-                            candidateDecisions[i, j] = (MatchTier.SingleInstanceFallback, MatchConfidence.High, "Pass 2 (Bipartite: Single-Instance Fallback)");
+                            candidateDecisions[i, j] = (MatchTier.SingleInstanceFallback, MatchConfidence.High, "Pass 2 (Bipartite: Single-Instance Fallback)", breakdown);
                         }
                         else if (geomScore > 0.0 && geomDistinguishes)
                         {
-                            candidateDecisions[i, j] = (MatchTier.Geometry, MatchConfidence.Low, "Pass 2 (Bipartite: Geometry)");
+                            candidateDecisions[i, j] = (MatchTier.Geometry, MatchConfidence.Low, "Pass 2 (Bipartite: Geometry)", breakdown);
                         }
                         else
                         {
-                            candidateDecisions[i, j] = (MatchTier.OrderFallback, MatchConfidence.Low, "Pass 2 (Bipartite: Order Fallback)");
+                            candidateDecisions[i, j] = (MatchTier.OrderFallback, MatchConfidence.Low, "Pass 2 (Bipartite: Order Fallback)", breakdown);
                         }
                     }
                 }
@@ -494,7 +508,7 @@ namespace WinStasis.Matching
                     if (col >= 0 && col < k)
                     {
                         var matched = liveCandidates[col].Live;
-                        var (tier, confidence, reason) = candidateDecisions[i, col];
+                        var (tier, confidence, reason, breakdown) = candidateDecisions[i, col];
                         int targetId = savedCandidates[i].Record.TargetId;
 
                         result.Decisions[targetId] = new MatchDecision(
@@ -504,7 +518,8 @@ namespace WinStasis.Matching
                             confidence,
                             scores[i, col],
                             reason,
-                            ShouldStampToken: confidence == MatchConfidence.High);
+                            ShouldStampToken: confidence == MatchConfidence.High,
+                            Breakdown: breakdown);
 
                         unallocatedCandidates.Remove(matched);
                     }
@@ -515,6 +530,28 @@ namespace WinStasis.Matching
             {
                 if (!result.Decisions.ContainsKey(rec.TargetId))
                 {
+                    int totalLiveForProc = totalLiveByProc.GetValueOrDefault(rec.ProcessName, 0);
+                    int remainingLiveForProc = unallocatedCandidates.Count(c =>
+                        c.ProcessName.Equals(rec.ProcessName, StringComparison.OrdinalIgnoreCase));
+
+                    string note;
+                    if (totalLiveForProc == 0)
+                    {
+                        note = "No open windows found for this process.";
+                    }
+                    else if (remainingLiveForProc == 0)
+                    {
+                        note = $"All {totalLiveForProc} open window(s) for this process were claimed by other targets.";
+                    }
+                    else if (IsMultiInstance(rec.ProcessName) && !options.BestEffort)
+                    {
+                        note = $"Multi-instance safety cutoff: {remainingLiveForProc} remaining window(s) had zero title, anchor, tab, or desktop signal (pass --best-effort for geometry fallback).";
+                    }
+                    else
+                    {
+                        note = "No available candidate window matched.";
+                    }
+
                     result.Decisions[rec.TargetId] = new MatchDecision(
                         rec.TargetId,
                         null,
@@ -522,7 +559,9 @@ namespace WinStasis.Matching
                         MatchConfidence.None,
                         0.0,
                         "Not Found",
-                        ShouldStampToken: false);
+                        ShouldStampToken: false,
+                        Breakdown: null,
+                        DiagnosticNote: note);
                 }
             }
 

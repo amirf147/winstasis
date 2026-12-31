@@ -25,6 +25,15 @@ namespace WinStasis.Matching
         High
     }
 
+    public sealed record MatchScoreBreakdown(
+        double Title,
+        double Anchor,
+        double Tab,
+        double Desktop,
+        double Geometry,
+        double Order,
+        bool ClassMatched);
+
     public sealed record MatchOptions(bool IgnoreTokens = false, bool BestEffort = false);
 
     public sealed record MatchDecision(
@@ -34,7 +43,9 @@ namespace WinStasis.Matching
         MatchConfidence Confidence,
         double Score,
         string Reason,
-        bool ShouldStampToken);
+        bool ShouldStampToken,
+        MatchScoreBreakdown? Breakdown = null,
+        string? DiagnosticNote = null);
 
     public sealed class WindowMatchResult
     {

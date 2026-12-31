@@ -973,6 +973,41 @@ namespace WinStasis.Tests
             Assert.Equal(MatchTier.CaptionOverlap, result.Decisions[1].Tier);
             Assert.Equal(MatchConfidence.Medium, result.Decisions[1].Confidence);
             Assert.False(result.Decisions[1].ShouldStampToken);
+            Assert.NotNull(result.Decisions[1].Breakdown);
+            Assert.True(result.Decisions[1].Breakdown!.Anchor > 0.0);
+        }
+
+        [Fact]
+        public void Stage2_ClassNameTieBreak_DoesNotBypassSafetyCutoff_AndPopulatesDiagnosticNote()
+        {
+            var env = new FakeWindowingEnvironment();
+            var profile = new SessionProfile
+            {
+                ProfileName = "class-tiebreak",
+                Windows = new[]
+                {
+                    new WindowRecord { TargetId = 1, ProcessName = "app", ClassName = "MainClass", WindowTitle = "Old A - App", X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 },
+                    new WindowRecord { TargetId = 2, ProcessName = "app", ClassName = "DialogClass", WindowTitle = "Old B - App", X = 0, Y = 0, Width = 800, Height = 600, ShowCmd = 1 }
+                }
+            };
+
+            env.Windows[201] = new FakeWindowingEnvironment.WindowState { Hwnd = 201, ProcessName = "app", ClassName = "DialogClass", Title = "New X - App", Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 800, 600) } };
+            env.Windows[202] = new FakeWindowingEnvironment.WindowState { Hwnd = 202, ProcessName = "app", ClassName = "MainClass", Title = "New Y - App", Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 800, 600) } };
+
+            var matcher = new WindowMatcher(env);
+            var snapshot = env.CaptureDesktop(new CaptureSnapshotOptions());
+
+            // Safe mode: ClassName must NOT bypass multi-instance cutoff.
+            var safe = matcher.Match(profile.Windows, snapshot, new MatchOptions(BestEffort: false));
+            Assert.Equal(MatchTier.Unmatched, safe.Decisions[1].Tier);
+            Assert.Contains("Multi-instance safety cutoff", safe.Decisions[1].DiagnosticNote);
+
+            // Best-effort mode: identical geometry/order broken deterministically by ClassName.
+            var bestEffort = matcher.Match(profile.Windows, snapshot, new MatchOptions(BestEffort: true));
+            Assert.Equal(202, bestEffort.Decisions[1].Hwnd);
+            Assert.True(bestEffort.Decisions[1].Breakdown!.ClassMatched);
+            Assert.Equal(201, bestEffort.Decisions[2].Hwnd);
+            Assert.True(bestEffort.Decisions[2].Breakdown!.ClassMatched);
         }
     }
 }

@@ -31,7 +31,8 @@ namespace WinStasis.Restore
                     options.TargetId,
                     TargetNotFoundError: true,
                     Items: Array.Empty<PlannedWindowRestore>(),
-                    DesktopNumbers: snapshot.DesktopNumbers);
+                    DesktopNumbers: snapshot.DesktopNumbers,
+                    LiveDisplays: snapshot.DisplayList);
             }
 
             // Always match the full profile cohort so --target X cannot steal a sibling window.
@@ -62,7 +63,7 @@ namespace WinStasis.Restore
                     : null;
 
                 var rawTargetRect = new WindowRect(win.X, win.Y, win.X + win.Width, win.Y + win.Height);
-                WindowRect clampedTargetRect = ClampToNearestMonitor(rawTargetRect);
+                (WindowRect clampedTargetRect, WindowRect workArea) = ClampToNearestMonitor(rawTargetRect);
 
                 bool isCorruptedMinimizedRect = win.X <= -10000 || win.Y <= -10000 ||
                     (win.ShowCmd == 2 && (win.Width < 200 || win.Height < 100));
@@ -81,23 +82,29 @@ namespace WinStasis.Restore
                     TargetShowCmd: targetShowCmd,
                     IsCorruptedMinimizedRect: isCorruptedMinimizedRect,
                     NeedsDwmCompensation: needsDwmCompensation,
-                    ShouldStampToken: shouldStampToken));
+                    ShouldStampToken: shouldStampToken,
+                    MonitorWorkArea: workArea));
             }
+
+            (bool displayChanged, string? displayNote) = EvaluateDisplayTopology(profile.Displays, snapshot.DisplayList);
 
             return new RestorePlan(
                 profile.ProfileName,
                 options.TargetId,
                 TargetNotFoundError: false,
                 Items: items,
-                DesktopNumbers: snapshot.DesktopNumbers);
+                DesktopNumbers: snapshot.DesktopNumbers,
+                DisplayTopologyChanged: displayChanged,
+                DisplayTopologyNote: displayNote,
+                LiveDisplays: snapshot.DisplayList);
         }
 
-        private WindowRect ClampToNearestMonitor(WindowRect targetRect)
+        private (WindowRect Clamped, WindowRect WorkArea) ClampToNearestMonitor(WindowRect targetRect)
         {
             WindowRect workArea = _env.GetWorkAreaForRect(targetRect);
             if (workArea.Width <= 0 || workArea.Height <= 0)
             {
-                return targetRect;
+                return (targetRect, workArea);
             }
 
             if (targetRect.Left < workArea.Left || targetRect.Right > workArea.Right ||
@@ -107,10 +114,35 @@ namespace WinStasis.Restore
                 int height = Math.Min(targetRect.Height, workArea.Height);
                 int newLeft = Math.Clamp(targetRect.Left, workArea.Left, workArea.Right - width);
                 int newTop = Math.Clamp(targetRect.Top, workArea.Top, workArea.Bottom - height);
-                return new WindowRect(newLeft, newTop, newLeft + width, newTop + height);
+                return (new WindowRect(newLeft, newTop, newLeft + width, newTop + height), workArea);
             }
 
-            return targetRect;
+            return (targetRect, workArea);
+        }
+
+        private static (bool Changed, string? Note) EvaluateDisplayTopology(
+            DisplayInfo[]? savedDisplays,
+            IReadOnlyList<DisplayInfo> liveDisplays)
+        {
+            if (savedDisplays == null || savedDisplays.Length == 0 || liveDisplays == null || liveDisplays.Count == 0)
+            {
+                return (false, null);
+            }
+
+            static string[] Fingerprint(IEnumerable<DisplayInfo> displays) => displays
+                .Select(d => $"{d.WorkArea.Left},{d.WorkArea.Top},{d.WorkArea.Width}x{d.WorkArea.Height}@{d.DpiX}x{d.DpiY}")
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray();
+
+            string[] savedFp = Fingerprint(savedDisplays);
+            string[] liveFp = Fingerprint(liveDisplays);
+
+            if (savedFp.Length != liveFp.Length || !savedFp.SequenceEqual(liveFp, StringComparer.Ordinal))
+            {
+                return (true, $"Display topology changed since capture (saved {savedDisplays.Length} display(s), live {liveDisplays.Count} display(s)); coordinates will be clamped to active work areas.");
+            }
+
+            return (false, null);
         }
     }
 }

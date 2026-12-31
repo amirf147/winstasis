@@ -21,14 +21,18 @@ namespace WinStasis.Restore
         int TargetShowCmd,
         bool IsCorruptedMinimizedRect,
         bool NeedsDwmCompensation,
-        bool ShouldStampToken);
+        bool ShouldStampToken,
+        WindowRect MonitorWorkArea = default);
 
     public sealed record RestorePlan(
         string ProfileName,
         int? RequestedTargetId,
         bool TargetNotFoundError,
         IReadOnlyList<PlannedWindowRestore> Items,
-        IReadOnlyDictionary<Guid, int> DesktopNumbers);
+        IReadOnlyDictionary<Guid, int> DesktopNumbers,
+        bool DisplayTopologyChanged = false,
+        string? DisplayTopologyNote = null,
+        IReadOnlyList<DisplayInfo>? LiveDisplays = null);
 
     public sealed record WindowRestoreOutcome(
         PlannedWindowRestore Planned,

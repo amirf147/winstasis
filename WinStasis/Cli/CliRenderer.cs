@@ -2,13 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using WinStasis.Interfaces;
+using WinStasis.Matching;
 using WinStasis.Models;
 using WinStasis.Restore;
 
 namespace WinStasis.Cli
 {
     /// <summary>
-    /// Formats capture, list, dry-run plan, and restore report output to an injected TextWriter.
+    /// Formats capture, list, delete, dry-run plan, and restore report output to an injected TextWriter.
+    /// Supports deterministic per-run redaction via <see cref="OutputRedactor"/>.
     /// </summary>
     public sealed class CliRenderer
     {
@@ -19,19 +22,35 @@ namespace WinStasis.Cli
             _out = output;
         }
 
-        public void RenderCapture(CaptureResult result, string filePath, bool verbose)
+        public void RenderCapture(
+            CaptureResult result,
+            string filePath,
+            bool verbose,
+            OutputRedactor? redactor = null)
         {
             if (verbose)
             {
+                if (result.Profile.Displays.Length > 0)
+                {
+                    _out.WriteLine($"  [Displays] {result.Profile.Displays.Length} active display(s):");
+                    for (int i = 0; i < result.Profile.Displays.Length; i++)
+                    {
+                        var d = result.Profile.Displays[i];
+                        string primaryTag = d.IsPrimary ? " [Primary]" : string.Empty;
+                        _out.WriteLine($"    Display {i + 1}{primaryTag}: WorkArea=({d.WorkArea.Left},{d.WorkArea.Top} {d.WorkArea.Width}x{d.WorkArea.Height}), DPI={d.DpiX}x{d.DpiY}");
+                    }
+                }
+
                 foreach (var item in result.Items)
                 {
                     var win = item.Record;
                     var diag = item.Diagnostics;
-                    string className = diag?.ClassName ?? string.Empty;
-                    _out.WriteLine($"  [Capture] [{win.TargetId:D2}] {win.ProcessName}.exe (HWND: 0x{win.Hwnd:X}, Token: 0x{win.InstanceToken:X}, Tabs: {win.Tabs.Length}, Class: \"{className}\", ShowCmd: {win.ShowCmd}) - \"{win.WindowTitle}\"");
+                    string className = !string.IsNullOrEmpty(win.ClassName) ? win.ClassName : (diag?.ClassName ?? string.Empty);
+                    string title = FormatTitle(win.WindowTitle, redactor);
+                    _out.WriteLine($"  [Capture] [{win.TargetId:D2}] {win.ProcessName}.exe (HWND: 0x{win.Hwnd:X}, Token: 0x{win.InstanceToken:X}, Tabs: {win.Tabs.Length}, Class: \"{className}\", ShowCmd: {win.ShowCmd}) - \"{title}\"");
                     if (win.Tabs.Length > 0)
                     {
-                        _out.WriteLine($"    Tabs: [{string.Join(", ", win.Tabs.Select(t => $"\"{t}\""))}]");
+                        _out.WriteLine($"    Tabs: [{string.Join(", ", win.Tabs.Select(t => $"\"{FormatTab(t, redactor)}\""))}]");
                     }
                     if (diag != null)
                     {
@@ -40,15 +59,94 @@ namespace WinStasis.Cli
                         _out.WriteLine($"    Margins: L={diag.FrameMargins.Left}, T={diag.FrameMargins.Top}, R={diag.FrameMargins.Right}, B={diag.FrameMargins.Bottom} -> Saved=({win.X},{win.Y} {win.Width}x{win.Height})");
                     }
                 }
+
+                if (result.SkippedPrivateWindows.Count > 0 || result.FilteredWindows.Count > 0)
+                {
+                    int totalFiltered = result.SkippedPrivateWindows.Count + result.FilteredWindows.Count;
+                    _out.WriteLine($"  [Filtered] {totalFiltered} window(s) excluded:");
+                    foreach (var fw in result.SkippedPrivateWindows)
+                    {
+                        _out.WriteLine($"    {fw.ProcessName}.exe (HWND: 0x{fw.Hwnd:X}, Class: \"{fw.ClassName}\") - \"{FormatTitle(fw.Title, redactor)}\" -> {fw.Reason}");
+                    }
+                    foreach (var fw in result.FilteredWindows)
+                    {
+                        _out.WriteLine($"    {fw.ProcessName}.exe (HWND: 0x{fw.Hwnd:X}, Class: \"{fw.ClassName}\") - \"{FormatTitle(fw.Title, redactor)}\" -> {fw.Reason}");
+                    }
+                }
             }
 
             _out.WriteLine($"Successfully saved {result.Profile.Windows.Length} windows to profile '{result.Profile.ProfileName}'.");
-            _out.WriteLine($"Storage Location: {filePath}");
+            _out.WriteLine($"Storage Location: {FormatPath(filePath, redactor)}");
+
+            if (result.SkippedPrivateWindows.Count > 0)
+            {
+                _out.WriteLine($"Note: Skipped {result.SkippedPrivateWindows.Count} private browser window(s) (pass --include-private to capture).");
+            }
+
+            if (result.TabMode == TabCaptureMode.None)
+            {
+                _out.WriteLine("Note: UIA tab capture disabled (--no-tabs).");
+            }
+            else if (result.TabCapturedWindowCount > 0)
+            {
+                string scope = result.TabMode == TabCaptureMode.All ? "window(s) (--all-tabs)" : "multi-instance window(s)";
+                _out.WriteLine($"Note: Captured UIA tabs for {result.TabCapturedWindowCount} {scope} (pass --no-tabs to omit).");
+            }
+
+            if (redactor != null)
+            {
+                _out.WriteLine("Note: Console output redacted (--redact). Saved profile remains unredacted locally.");
+            }
         }
 
-        public void RenderList(SessionProfile profile, IReadOnlyDictionary<Guid, int> desktopNumbers)
+        public void RenderProfileList(
+            IReadOnlyList<ProfileSummary> profiles,
+            string storageLocation,
+            OutputRedactor? redactor = null)
         {
-            _out.WriteLine($"Profile: {profile.ProfileName} (Saved: {profile.CreatedAt})");
+            _out.WriteLine($"Storage Location: {FormatPath(storageLocation, redactor)}");
+            if (profiles.Count == 0)
+            {
+                _out.WriteLine("No saved profiles found.");
+                return;
+            }
+
+            _out.WriteLine(new string('-', 80));
+            foreach (var p in profiles)
+            {
+                if (p.IsCorrupted)
+                {
+                    _out.WriteLine($"  {p.ProfileName,-20} [Corrupted]   {FormatSize(p.FileSizeBytes),8}");
+                }
+                else
+                {
+                    string saved = p.CreatedAt?.ToString("yyyy-MM-dd HH:mm:ss") ?? "unknown";
+                    _out.WriteLine($"  {p.ProfileName,-20} {p.WindowCount,3} windows   v{p.SchemaVersion}   {FormatSize(p.FileSizeBytes),8}   Saved: {saved}");
+                }
+            }
+            _out.WriteLine(new string('-', 80));
+            _out.WriteLine($"Total: {profiles.Count} profile(s). Run 'winst list <profile>' to inspect or 'winst delete <profile>' to remove.");
+        }
+
+        public void RenderList(
+            SessionProfile profile,
+            IReadOnlyDictionary<Guid, int> desktopNumbers,
+            bool verbose = false,
+            OutputRedactor? redactor = null)
+        {
+            _out.WriteLine($"Profile: {profile.ProfileName} (Saved: {profile.CreatedAt}, Schema: v{profile.SchemaVersion})");
+
+            if (verbose && profile.Displays.Length > 0)
+            {
+                _out.WriteLine($"Displays ({profile.Displays.Length}):");
+                for (int i = 0; i < profile.Displays.Length; i++)
+                {
+                    var d = profile.Displays[i];
+                    string primaryTag = d.IsPrimary ? " [Primary]" : string.Empty;
+                    _out.WriteLine($"  Display {i + 1}{primaryTag}: WorkArea=({d.WorkArea.Left},{d.WorkArea.Top} {d.WorkArea.Width}x{d.WorkArea.Height}), DPI={d.DpiX}x{d.DpiY}");
+                }
+            }
+
             _out.WriteLine(new string('-', 80));
 
             foreach (var win in profile.Windows)
@@ -69,13 +167,41 @@ namespace WinStasis.Cli
                     workspaceStr = "[WS: Global]";
                 }
 
-                _out.WriteLine($"[{win.TargetId:D2}] {workspaceStr,-14} {win.ProcessName}.exe - \"{win.WindowTitle}\"");
+                _out.WriteLine($"[{win.TargetId:D2}] {workspaceStr,-14} {win.ProcessName}.exe - \"{FormatTitle(win.WindowTitle, redactor)}\"");
+
+                if (verbose)
+                {
+                    _out.WriteLine($"     Class: \"{win.ClassName}\", Bounds: ({win.X},{win.Y} {win.Width}x{win.Height}), ShowCmd: {win.ShowCmd}, Tabs: {win.Tabs.Length}");
+                    if (win.Tabs.Length > 0)
+                    {
+                        _out.WriteLine($"     Tabs: [{string.Join(", ", win.Tabs.Select(t => $"\"{FormatTab(t, redactor)}\""))}]");
+                    }
+                }
             }
 
             _out.WriteLine(new string('-', 80));
         }
 
-        public void RenderDryRunPlan(RestorePlan plan, bool verbose)
+        public void RenderDeleteResult(
+            string? profileName,
+            int deletedCount,
+            string storageLocation,
+            OutputRedactor? redactor = null)
+        {
+            if (profileName != null)
+            {
+                _out.WriteLine($"Deleted profile '{profileName}'.");
+            }
+            else
+            {
+                _out.WriteLine($"Deleted {deletedCount} profile(s) from {FormatPath(storageLocation, redactor)}.");
+            }
+        }
+
+        public void RenderDryRunPlan(
+            RestorePlan plan,
+            bool verbose,
+            OutputRedactor? redactor = null)
         {
             if (plan.TargetNotFoundError)
             {
@@ -83,7 +209,14 @@ namespace WinStasis.Cli
                 return;
             }
 
-            _out.WriteLine($"[Dry-Run] Planning {(plan.RequestedTargetId.HasValue ? "target " + plan.RequestedTargetId : "all windows")} from profile '{plan.ProfileName}' (no changes will be applied)...\n");
+            _out.WriteLine($"[Dry-Run] Planning {(plan.RequestedTargetId.HasValue ? "target " + plan.RequestedTargetId : "all windows")} from profile '{plan.ProfileName}' (no changes will be applied)...");
+
+            if (plan.DisplayTopologyChanged && !string.IsNullOrWhiteSpace(plan.DisplayTopologyNote))
+            {
+                _out.WriteLine($"Note: {plan.DisplayTopologyNote}");
+            }
+
+            _out.WriteLine();
 
             int matchedCount = 0;
             int notFoundCount = 0;
@@ -93,8 +226,12 @@ namespace WinStasis.Cli
                 var win = item.Record;
                 if (item.MatchedWindow == null)
                 {
-                    _out.WriteLine($"[Not Found]     [{win.TargetId:D2}] {win.ProcessName}.exe - \"{win.WindowTitle}\"");
+                    _out.WriteLine($"[Not Found]     [{win.TargetId:D2}] {win.ProcessName}.exe - \"{FormatTitle(win.WindowTitle, redactor)}\"");
                     _out.WriteLine($"                -> Application is closed or no confident match found.");
+                    if (verbose && !string.IsNullOrWhiteSpace(item.Decision.DiagnosticNote))
+                    {
+                        _out.WriteLine($"    Reason: {item.Decision.DiagnosticNote}");
+                    }
                     notFoundCount++;
                     continue;
                 }
@@ -105,17 +242,22 @@ namespace WinStasis.Cli
 
                 if (verbose)
                 {
-                    _out.WriteLine($"    Saved Title: \"{win.WindowTitle}\"");
-                    _out.WriteLine($"    Live Title:  \"{item.MatchedWindow.Title}\"");
+                    _out.WriteLine($"    Saved Title: \"{FormatTitle(win.WindowTitle, redactor)}\"");
+                    _out.WriteLine($"    Live Title:  \"{FormatTitle(item.MatchedWindow.Title, redactor)}\"");
                     _out.WriteLine($"    Score={item.Decision.Score:F1}, Tier={item.Decision.Tier}, StampToken={(item.ShouldStampToken ? "Yes" : "No")}");
-                    _out.WriteLine($"    Target Clamping: Saved=({item.RawTargetRect.Left},{item.RawTargetRect.Top} {item.RawTargetRect.Width}x{item.RawTargetRect.Height}) -> Clamped=({item.ClampedTargetRect.Left},{item.ClampedTargetRect.Top} {item.ClampedTargetRect.Width}x{item.ClampedTargetRect.Height}), ShowCmd={item.TargetShowCmd}");
+                    WriteScoreBreakdown(item.Decision.Breakdown);
+                    string workAreaSuffix = FormatWorkAreaSuffix(item.MonitorWorkArea);
+                    _out.WriteLine($"    Target Clamping: Saved=({item.RawTargetRect.Left},{item.RawTargetRect.Top} {item.RawTargetRect.Width}x{item.RawTargetRect.Height}) -> Clamped=({item.ClampedTargetRect.Left},{item.ClampedTargetRect.Top} {item.ClampedTargetRect.Width}x{item.ClampedTargetRect.Height}){workAreaSuffix}, ShowCmd={item.TargetShowCmd}");
                 }
             }
 
             _out.WriteLine($"\nDry-run complete: {matchedCount} matched, {notFoundCount} missing. Zero windows modified.");
         }
 
-        public void RenderRestoreReport(RestoreReport report, bool verbose)
+        public void RenderRestoreReport(
+            RestoreReport report,
+            bool verbose,
+            OutputRedactor? redactor = null)
         {
             var plan = report.Plan;
             if (plan.TargetNotFoundError)
@@ -124,7 +266,14 @@ namespace WinStasis.Cli
                 return;
             }
 
-            _out.WriteLine($"Restoring {(plan.RequestedTargetId.HasValue ? "target " + plan.RequestedTargetId : "all windows")} from profile '{plan.ProfileName}'...\n");
+            _out.WriteLine($"Restoring {(plan.RequestedTargetId.HasValue ? "target " + plan.RequestedTargetId : "all windows")} from profile '{plan.ProfileName}'...");
+
+            if (plan.DisplayTopologyChanged && !string.IsNullOrWhiteSpace(plan.DisplayTopologyNote))
+            {
+                _out.WriteLine($"Note: {plan.DisplayTopologyNote}");
+            }
+
+            _out.WriteLine();
 
             foreach (var outcome in report.Outcomes)
             {
@@ -133,8 +282,12 @@ namespace WinStasis.Cli
 
                 if (item.MatchedWindow == null)
                 {
-                    _out.WriteLine($"[Not Found] [{win.TargetId:D2}] {win.ProcessName}.exe - \"{win.WindowTitle}\"");
+                    _out.WriteLine($"[Not Found] [{win.TargetId:D2}] {win.ProcessName}.exe - \"{FormatTitle(win.WindowTitle, redactor)}\"");
                     _out.WriteLine($"            -> Application is closed or no available window found.");
+                    if (verbose && !string.IsNullOrWhiteSpace(item.Decision.DiagnosticNote))
+                    {
+                        _out.WriteLine($"    Reason: {item.Decision.DiagnosticNote}");
+                    }
                     continue;
                 }
 
@@ -152,9 +305,10 @@ namespace WinStasis.Cli
                     var apply = outcome.ApplyResult;
                     var preDiag = item.MatchedWindow.Diagnostics;
                     string liveTitle = string.IsNullOrEmpty(apply.PostTitle) ? item.MatchedWindow.Title : apply.PostTitle;
-                    string className = preDiag?.ClassName ?? string.Empty;
+                    string className = preDiag?.ClassName ?? item.MatchedWindow.ClassName;
 
-                    _out.WriteLine($"    Match: {item.Decision.Reason} [Confidence={item.Decision.Confidence}, Score={item.Decision.Score:F1}, StampToken={(item.ShouldStampToken ? "Yes" : "No")}] -> HWND 0x{item.MatchedWindow.Hwnd:X} (Class: \"{className}\", Title: \"{liveTitle}\")");
+                    _out.WriteLine($"    Match: {item.Decision.Reason} [Confidence={item.Decision.Confidence}, Score={item.Decision.Score:F1}, StampToken={(item.ShouldStampToken ? "Yes" : "No")}] -> HWND 0x{item.MatchedWindow.Hwnd:X} (Class: \"{className}\", Title: \"{FormatTitle(liveTitle, redactor)}\")");
+                    WriteScoreBreakdown(item.Decision.Breakdown);
 
                     if (preDiag != null)
                     {
@@ -162,7 +316,8 @@ namespace WinStasis.Cli
                         _out.WriteLine($"    Pre-Restore Bounds: Win32=({preDiag.RawWin32Rect.Left},{preDiag.RawWin32Rect.Top} {preDiag.RawWin32Rect.Width}x{preDiag.RawWin32Rect.Height}) | DWM=({preDiag.VisibleDwmRect.Left},{preDiag.VisibleDwmRect.Top} {preDiag.VisibleDwmRect.Width}x{preDiag.VisibleDwmRect.Height})");
                     }
 
-                    _out.WriteLine($"    Target Clamping: Saved=({item.RawTargetRect.Left},{item.RawTargetRect.Top} {item.RawTargetRect.Width}x{item.RawTargetRect.Height}) -> Clamped=({item.ClampedTargetRect.Left},{item.ClampedTargetRect.Top} {item.ClampedTargetRect.Width}x{item.ClampedTargetRect.Height})");
+                    string workAreaSuffix = FormatWorkAreaSuffix(item.MonitorWorkArea);
+                    _out.WriteLine($"    Target Clamping: Saved=({item.RawTargetRect.Left},{item.RawTargetRect.Top} {item.RawTargetRect.Width}x{item.RawTargetRect.Height}) -> Clamped=({item.ClampedTargetRect.Left},{item.ClampedTargetRect.Top} {item.ClampedTargetRect.Width}x{item.ClampedTargetRect.Height}){workAreaSuffix}");
 
                     if (item.NeedsDwmCompensation)
                     {
@@ -198,6 +353,33 @@ namespace WinStasis.Cli
                 : $"\nRestore complete: {report.RestoredCount} restored, {report.NotFoundCount} missing.";
             _out.WriteLine(summary);
         }
+
+        private void WriteScoreBreakdown(MatchScoreBreakdown? b)
+        {
+            if (b == null)
+            {
+                return;
+            }
+
+            _out.WriteLine($"    Breakdown: Title={b.Title:F0}, Anchor={b.Anchor:F1}, Tab={b.Tab:F1}, Desktop={b.Desktop:F0}, Geom={b.Geometry:F1}, Order={b.Order:F1}, ClassMatch={(b.ClassMatched ? "Yes" : "No")}");
+        }
+
+        private static string FormatWorkAreaSuffix(WindowRect workArea) =>
+            workArea.Width > 0 && workArea.Height > 0
+                ? $" [WorkArea=({workArea.Left},{workArea.Top} {workArea.Width}x{workArea.Height})]"
+                : string.Empty;
+
+        private static string FormatTitle(string title, OutputRedactor? redactor) =>
+            redactor != null ? redactor.RedactTitle(title) : title;
+
+        private static string FormatTab(string tab, OutputRedactor? redactor) =>
+            redactor != null ? redactor.RedactTab(tab) : tab;
+
+        private static string FormatPath(string path, OutputRedactor? redactor) =>
+            redactor != null ? redactor.RedactPath(path) : path;
+
+        private static string FormatSize(long bytes) =>
+            bytes >= 1024 ? $"{bytes / 1024.0:F1} KB" : $"{bytes} B";
 
         private static string FormatWorkspaceLabel(bool isPinned, Guid desktopId, IReadOnlyDictionary<Guid, int> desktopNumbers)
         {
