@@ -36,19 +36,34 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $repo = "${{ github.repository }}"
           $curated = "docs/releases/$tag.md"
-
-          if (Test-Path $curated) {
-            Copy-Item $curated ./release_notes.md
-            exit 0
-          }
+          $sha256 = (Get-FileHash ./publish/winst.exe -Algorithm SHA256).Hash.ToUpperInvariant()
 
           $prevTag = ""
           try {
             $prevTag = (git describe --tags --abbrev=0 --match "v*" "$tag^" 2>$null).Trim()
           } catch {}
 
+          $changelogLine = if ($prevTag) { "**Full Changelog**: https://github.com/$repo/compare/$prevTag...$tag" } else { "" }
+
+          if (Test-Path $curated) {
+            $content = Get-Content -Path $curated -Raw
+            $content = $content.Replace("{{SHA256}}", $sha256)
+            if ($content -notmatch $sha256) {
+              $fence = '```'
+              $checksumBlock = "`n`n## Checksums`n`n${fence}text`nSHA256 (winst.exe): $sha256`n${fence}`n"
+              $content = $content.TrimEnd() + $checksumBlock
+            }
+            if ($changelogLine -and ($content -notmatch "Full Changelog")) {
+              $content = $content.TrimEnd() + "`n`n$changelogLine`n"
+            }
+            $content | Set-Content -Path ./release_notes.md -Encoding utf8 -NoNewline
+            exit 0
+          }
+
+          Write-Output "::notice::No curated release notes found at $curated; generating structured fallback notes from commit history."
+
           $range = if ($prevTag) { "$prevTag..$tag" } else { $tag }
-          $commits = git log $range --no-merges --pretty=format:"%s (%h)"
+          $rawLog = git log $range --no-merges --pretty=format:"%h%x1f%s%x1f%b%x1e"
 
           $groups = [ordered]@{
             "Features" = @()
@@ -59,14 +74,52 @@ jobs:
             "Other Changes" = @()
           }
 
-          foreach ($line in $commits) {
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            if ($line -match '^feat(\([^)]+\))?:\s*(.+)$') { $groups["Features"] += $Matches[2] }
-            elseif ($line -match '^fix(\([^)]+\))?:\s*(.+)$') { $groups["Fixes"] += $Matches[2] }
-            elseif ($line -match '^refactor(\([^)]+\))?:\s*(.+)$') { $groups["Architecture & Refactoring"] += $Matches[2] }
-            elseif ($line -match '^(ci|build)(\([^)]+\))?:\s*(.+)$') { $groups["CI & Build"] += $Matches[3] }
-            elseif ($line -match '^docs(\([^)]+\))?:\s*(.+)$') { $groups["Documentation"] += $Matches[2] }
-            else { $groups["Other Changes"] += $line }
+          foreach ($record in ($rawLog -split "`x1e")) {
+            $trimmed = $record.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+            $parts = $trimmed -split "`x1f", 3
+            $hash = $parts[0].Trim()
+            $subject = if ($parts.Length -ge 2) { $parts[1].Trim() } else { "" }
+            $body = if ($parts.Length -ge 3) { $parts[2].Trim() } else { "" }
+            if ([string]::IsNullOrWhiteSpace($subject)) { continue }
+
+            $category = "Other Changes"
+            $display = "$subject ($hash)"
+            if ($subject -match '^feat(\([^)]+\))?:\s*(.+)$') {
+              $category = "Features"
+              $scope = if ($Matches[1]) { "**$($Matches[1].Trim('()')):** " } else { "" }
+              $display = "$scope$($Matches[2]) ($hash)"
+            } elseif ($subject -match '^fix(\([^)]+\))?:\s*(.+)$') {
+              $category = "Fixes"
+              $scope = if ($Matches[1]) { "**$($Matches[1].Trim('()')):** " } else { "" }
+              $display = "$scope$($Matches[2]) ($hash)"
+            } elseif ($subject -match '^refactor(\([^)]+\))?:\s*(.+)$') {
+              $category = "Architecture & Refactoring"
+              $scope = if ($Matches[1]) { "**$($Matches[1].Trim('()')):** " } else { "" }
+              $display = "$scope$($Matches[2]) ($hash)"
+            } elseif ($subject -match '^(ci|build)(\([^)]+\))?:\s*(.+)$') {
+              $category = "CI & Build"
+              $scope = if ($Matches[2]) { "**$($Matches[2].Trim('()')):** " } else { "" }
+              $display = "$scope$($Matches[3]) ($hash)"
+            } elseif ($subject -match '^docs(\([^)]+\))?:\s*(.+)$') {
+              $category = "Documentation"
+              $scope = if ($Matches[1]) { "**$($Matches[1].Trim('()')):** " } else { "" }
+              $display = "$scope$($Matches[2]) ($hash)"
+            }
+
+            $entryLines = @("* $display")
+            if (-not [string]::IsNullOrWhiteSpace($body)) {
+              foreach ($bLine in ($body -split "`r?`n")) {
+                $clean = $bLine.Trim()
+                if ([string]::IsNullOrWhiteSpace($clean)) { continue }
+                if ($clean -match '^[-*]\s+(.+)$') {
+                  $entryLines += "  * $($Matches[1])"
+                } else {
+                  $entryLines += "  * $clean"
+                }
+              }
+            }
+            $groups[$category] += ($entryLines -join "`n")
           }
 
           $out = @("## What's Changed", "")
@@ -74,14 +127,21 @@ jobs:
             if ($groups[$key].Count -gt 0) {
               $out += "### $key"
               foreach ($item in $groups[$key]) {
-                $out += "* $item"
+                $out += $item
               }
               $out += ""
             }
           }
 
-          if ($prevTag) {
-            $out += "**Full Changelog**: https://github.com/$repo/compare/$prevTag...$tag"
+          $out += "## Checksums"
+          $out += ""
+          $out += '```text'
+          $out += "SHA256 (winst.exe): $sha256"
+          $out += '```'
+          $out += ""
+
+          if ($changelogLine) {
+            $out += $changelogLine
           }
 
           $out -join "`n" | Set-Content -Path ./release_notes.md -Encoding utf8
