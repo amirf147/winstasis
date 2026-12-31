@@ -3,7 +3,17 @@ using System.Collections.Generic;
 
 namespace WinStasis.Models
 {
-    public sealed record CaptureSnapshotOptions(bool IncludeTabs = false, bool IncludeDiagnostics = false);
+    public sealed record CaptureSnapshotOptions(
+        bool IncludeTabs = false,
+        bool IncludeDiagnostics = false,
+        bool IncludeFiltered = false);
+
+    public sealed record FilteredWindow(
+        long Hwnd,
+        string ProcessName,
+        string Title,
+        string ClassName,
+        string Reason);
 
     public sealed record LiveWindow(
         long Hwnd,
@@ -15,11 +25,18 @@ namespace WinStasis.Models
         bool IsPinned,
         long InstanceToken,
         string[] Tabs,
-        WindowDiagnostics? Diagnostics);
+        WindowDiagnostics? Diagnostics,
+        string ClassName = "");
 
     public sealed record DesktopSnapshot(
         IReadOnlyList<LiveWindow> Windows,
-        IReadOnlyDictionary<Guid, int> DesktopNumbers);
+        IReadOnlyDictionary<Guid, int> DesktopNumbers,
+        IReadOnlyList<DisplayInfo>? Displays = null,
+        IReadOnlyList<FilteredWindow>? FilteredWindows = null)
+    {
+        public IReadOnlyList<DisplayInfo> DisplayList => Displays ?? Array.Empty<DisplayInfo>();
+        public IReadOnlyList<FilteredWindow> FilteredList => FilteredWindows ?? Array.Empty<FilteredWindow>();
+    }
 
     public sealed record WindowApplyCommand(
         long Hwnd,

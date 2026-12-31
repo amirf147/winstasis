@@ -168,40 +168,145 @@ namespace WinStasis.Tests
         }
 
         [Fact]
-        public void Capture_PopulatesInstanceTokenAndTabs_AndStampsLiveWindow()
+        public void Capture_AutoTabMode_SkipsSingleInstanceTabsAndCapturesMultiInstanceTabs()
         {
             var env = new FakeWindowingEnvironment();
             env.Windows[601] = new FakeWindowingEnvironment.WindowState
             {
                 Hwnd = 601,
-                Title = "Browser Window - Waterfox",
+                Title = "Browser Window 1 - Waterfox",
                 ProcessName = "waterfox",
+                ClassName = "MozillaWindowClass",
                 Tabs = new[] { "Tab 1", "Tab 2" },
-                Placement = new WindowPlacement
-                {
-                    ShowCmd = 1,
-                    NormalPosition = new WindowRect(0, 0, 1000, 800)
-                },
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 1000, 800) },
                 VisibleBounds = new WindowRect(0, 0, 1000, 800)
+            };
+            env.Windows[602] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 602,
+                Title = "Browser Window 2 - Waterfox",
+                ProcessName = "waterfox",
+                ClassName = "MozillaWindowClass",
+                Tabs = new[] { "Tab 3" },
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(100, 0, 1100, 800) },
+                VisibleBounds = new WindowRect(100, 0, 1100, 800)
+            };
+            env.Windows[603] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 603,
+                Title = "Single Slack Window",
+                ProcessName = "slack",
+                ClassName = "Chrome_WidgetWin_1",
+                Tabs = new[] { "Secret DM", "HR Channel" },
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 900, 700) },
+                VisibleBounds = new WindowRect(0, 0, 900, 700)
             };
 
             var capturer = new WindowCapturer(env);
-            CaptureResult result = capturer.Capture("token-test", verbose: true);
-
-            using var sw = new StringWriter();
-            new CliRenderer(sw).RenderCapture(result, "token-test.json", verbose: true);
+            CaptureResult result = capturer.Capture("auto-tabs-test", new CaptureOptions(TabMode: TabCaptureMode.Auto, Verbose: true));
 
             var profile = result.Profile;
-            Assert.Single(profile.Windows);
-            var win = profile.Windows[0];
+            Assert.Equal(3, profile.SchemaVersion);
+            Assert.Single(profile.Displays);
+            Assert.Equal(3, profile.Windows.Length);
+            Assert.Equal(2, result.TabCapturedWindowCount);
 
-            Assert.NotEqual(0L, win.InstanceToken);
-            Assert.Equal(win.InstanceToken, env.StampedTokens[601]);
-            Assert.Equal(new[] { "Tab 1", "Tab 2" }, win.Tabs);
+            var wf1 = Array.Find(profile.Windows, w => w.Hwnd == 601)!;
+            var wf2 = Array.Find(profile.Windows, w => w.Hwnd == 602)!;
+            var slack = Array.Find(profile.Windows, w => w.Hwnd == 603)!;
 
-            string output = sw.ToString();
-            Assert.Contains($"Token: 0x{win.InstanceToken:X}", output);
-            Assert.Contains("Tabs: 2", output);
+            Assert.NotEqual(0L, wf1.InstanceToken);
+            Assert.Equal(wf1.InstanceToken, env.StampedTokens[601]);
+            Assert.Equal("MozillaWindowClass", wf1.ClassName);
+            Assert.Equal(new[] { "Tab 1", "Tab 2" }, wf1.Tabs);
+            Assert.Equal(new[] { "Tab 3" }, wf2.Tabs);
+            Assert.Empty(slack.Tabs);
+
+            Assert.Single(env.TabReadCalls);
+            Assert.Contains(601L, env.TabReadCalls[0]);
+            Assert.Contains(602L, env.TabReadCalls[0]);
+            Assert.DoesNotContain(603L, env.TabReadCalls[0]);
+        }
+
+        [Fact]
+        public void Capture_TabModes_AllAndNone_OverrideDefaultPolicy()
+        {
+            var env = new FakeWindowingEnvironment();
+            env.Windows[701] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 701,
+                Title = "Solo App",
+                ProcessName = "waterfox",
+                Tabs = new[] { "Solo Tab" },
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 1000, 800) }
+            };
+
+            var capturer = new WindowCapturer(env);
+
+            CaptureResult allResult = capturer.Capture("all-tabs", new CaptureOptions(TabMode: TabCaptureMode.All));
+            Assert.Equal(new[] { "Solo Tab" }, allResult.Profile.Windows[0].Tabs);
+            Assert.Equal(1, allResult.TabCapturedWindowCount);
+
+            env.TabReadCalls.Clear();
+            env.Windows[702] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 702,
+                Title = "Second App",
+                ProcessName = "waterfox",
+                Tabs = new[] { "Second Tab" },
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 1000, 800) }
+            };
+
+            CaptureResult noneResult = capturer.Capture("no-tabs", new CaptureOptions(TabMode: TabCaptureMode.None));
+            Assert.Empty(env.TabReadCalls);
+            Assert.All(noneResult.Profile.Windows, w => Assert.Empty(w.Tabs));
+            Assert.Equal(0, noneResult.TabCapturedWindowCount);
+        }
+
+        [Fact]
+        public void Capture_PrivateBrowserWindows_ExcludedByDefaultAndIncludedOnOptIn()
+        {
+            var env = new FakeWindowingEnvironment();
+            env.Windows[801] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 801,
+                Title = "Docs - Google Chrome",
+                ProcessName = "chrome",
+                Tabs = new[] { "Docs" },
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(0, 0, 1000, 800) }
+            };
+            env.Windows[802] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 802,
+                Title = "Portal - Google Chrome (Incognito)",
+                ProcessName = "chrome",
+                Tabs = new[] { "Secret Tab" },
+                Placement = new WindowPlacement { ShowCmd = 1, NormalPosition = new WindowRect(100, 0, 1100, 800) }
+            };
+            env.Windows[803] = new FakeWindowingEnvironment.WindowState
+            {
+                Hwnd = 803,
+                Title = "Overlay HUD",
+                ProcessName = "hud",
+                IsApp = false
+            };
+
+            var capturer = new WindowCapturer(env);
+
+            // Default: private browser skipped; remaining single chrome window does not query UIA tabs.
+            CaptureResult defaultResult = capturer.Capture("privacy-default", new CaptureOptions(Verbose: true));
+            Assert.Single(defaultResult.Profile.Windows);
+            Assert.Equal(801, defaultResult.Profile.Windows[0].Hwnd);
+            Assert.Single(defaultResult.SkippedPrivateWindows);
+            Assert.Equal(802, defaultResult.SkippedPrivateWindows[0].Hwnd);
+            Assert.Single(defaultResult.FilteredWindows);
+            Assert.Equal(803, defaultResult.FilteredWindows[0].Hwnd);
+            Assert.Empty(env.TabReadCalls);
+
+            // Opt-in: both chrome windows captured (making chrome multi-instance -> Auto captures tabs).
+            CaptureResult includeResult = capturer.Capture("privacy-optin", new CaptureOptions(IncludePrivateWindows: true));
+            Assert.Equal(2, includeResult.Profile.Windows.Length);
+            Assert.Empty(includeResult.SkippedPrivateWindows);
         }
     }
 }

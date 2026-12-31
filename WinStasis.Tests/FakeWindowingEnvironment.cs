@@ -36,6 +36,8 @@ namespace WinStasis.Tests
         }
 
         public Dictionary<long, WindowState> Windows { get; } = new();
+        public List<DisplayInfo> Displays { get; } = new();
+        public List<FilteredWindow> FilteredWindows { get; } = new();
         public WindowRect WorkArea { get; set; } = new(0, 0, 1920, 1080);
         public Func<WindowRect, WindowRect>? WorkAreaLookup { get; set; }
         public Dictionary<long, WindowPlacement> AppliedPlacements { get; } = new();
@@ -52,11 +54,16 @@ namespace WinStasis.Tests
         public DesktopSnapshot CaptureDesktop(CaptureSnapshotOptions options)
         {
             var liveWindows = new List<LiveWindow>();
+            var filtered = options.IncludeFiltered ? new List<FilteredWindow>(FilteredWindows) : null;
 
             foreach (var w in Windows.Values)
             {
                 if (!w.IsAlive || !w.IsVisible || !w.IsApp || string.IsNullOrWhiteSpace(w.Title))
                 {
+                    if (options.IncludeFiltered && w.IsAlive && w.IsVisible && !w.IsApp && !string.IsNullOrWhiteSpace(w.Title))
+                    {
+                        filtered!.Add(new FilteredWindow(w.Hwnd, w.ProcessName, w.Title, w.ClassName, "Non-app window"));
+                    }
                     continue;
                 }
 
@@ -82,10 +89,25 @@ namespace WinStasis.Tests
                     IsPinned: w.IsPinned,
                     InstanceToken: w.InstanceToken,
                     Tabs: options.IncludeTabs ? w.Tabs : Array.Empty<string>(),
-                    Diagnostics: diag));
+                    Diagnostics: diag,
+                    ClassName: w.ClassName));
             }
 
-            return new DesktopSnapshot(liveWindows, new Dictionary<Guid, int>(DesktopNumbers));
+            IReadOnlyList<DisplayInfo> displays = Displays.Count > 0
+                ? new List<DisplayInfo>(Displays)
+                : new[]
+                {
+                    new DisplayInfo
+                    {
+                        MonitorArea = WorkArea,
+                        WorkArea = WorkArea,
+                        DpiX = 96,
+                        DpiY = 96,
+                        IsPrimary = true
+                    }
+                };
+
+            return new DesktopSnapshot(liveWindows, new Dictionary<Guid, int>(DesktopNumbers), displays, filtered);
         }
 
         public IReadOnlyDictionary<long, string[]> ReadWindowTabs(IEnumerable<long> hwnds)

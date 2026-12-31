@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using WinStasis.Interfaces;
 using WinStasis.Models;
@@ -76,6 +78,51 @@ namespace WinStasis.Storage
         public bool Exists(string profileName) =>
             IsValidProfileName(profileName, out _) && File.Exists(GetFilePath(profileName));
 
+        public IReadOnlyList<ProfileSummary> ListProfiles()
+        {
+            if (!Directory.Exists(_sessionsDir))
+            {
+                return Array.Empty<ProfileSummary>();
+            }
+
+            var summaries = new List<ProfileSummary>();
+            string[] files = Directory.GetFiles(_sessionsDir, "*.json", SearchOption.TopDirectoryOnly)
+                .OrderBy(f => Path.GetFileNameWithoutExtension(f), StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            foreach (string filePath in files)
+            {
+                string profileName = Path.GetFileNameWithoutExtension(filePath);
+                long fileSize = 0;
+                try
+                {
+                    fileSize = new FileInfo(filePath).Length;
+                    string json = File.ReadAllText(filePath);
+                    var profile = JsonSerializer.Deserialize<SessionProfile>(json);
+                    if (profile == null || profile.Windows == null)
+                    {
+                        summaries.Add(new ProfileSummary(profileName, filePath, null, 0, 0, fileSize, IsCorrupted: true));
+                        continue;
+                    }
+
+                    summaries.Add(new ProfileSummary(
+                        ProfileName: string.IsNullOrWhiteSpace(profile.ProfileName) ? profileName : profile.ProfileName,
+                        FilePath: filePath,
+                        CreatedAt: profile.CreatedAt,
+                        WindowCount: profile.Windows.Length,
+                        SchemaVersion: profile.SchemaVersion,
+                        FileSizeBytes: fileSize,
+                        IsCorrupted: false));
+                }
+                catch
+                {
+                    summaries.Add(new ProfileSummary(profileName, filePath, null, 0, 0, fileSize, IsCorrupted: true));
+                }
+            }
+
+            return summaries;
+        }
+
         public ProfileLoadResult Load(string profileName)
         {
             if (!IsValidProfileName(profileName, out string? error))
@@ -98,11 +145,13 @@ namespace WinStasis.Storage
                     return new ProfileLoadResult(false, null, $"Profile '{profileName}' is empty or corrupted.");
                 }
 
-                // Upcast legacy v1 fields safely
+                // Upcast legacy v1/v2 fields safely to v3 defaults
+                profile.Displays ??= Array.Empty<DisplayInfo>();
                 foreach (var win in profile.Windows)
                 {
                     win.Tabs ??= Array.Empty<string>();
                     win.ProcessName ??= string.Empty;
+                    win.ClassName ??= string.Empty;
                     win.WindowTitle ??= string.Empty;
                 }
 
@@ -131,7 +180,8 @@ namespace WinStasis.Storage
             }
 
             Directory.CreateDirectory(_sessionsDir);
-            profile.SchemaVersion = 2;
+            profile.SchemaVersion = 3;
+            profile.Displays ??= Array.Empty<DisplayInfo>();
 
             string targetPath = GetFilePath(profile.ProfileName);
             string tmpPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
@@ -149,6 +199,40 @@ namespace WinStasis.Storage
                     try { File.Delete(tmpPath); } catch { }
                 }
             }
+        }
+
+        public bool Delete(string profileName)
+        {
+            if (!IsValidProfileName(profileName, out string? error))
+            {
+                throw new ArgumentException(error, nameof(profileName));
+            }
+
+            string path = GetFilePath(profileName);
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            File.Delete(path);
+            return true;
+        }
+
+        public int DeleteAll()
+        {
+            if (!Directory.Exists(_sessionsDir))
+            {
+                return 0;
+            }
+
+            int deleted = 0;
+            foreach (string filePath in Directory.GetFiles(_sessionsDir, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                File.Delete(filePath);
+                deleted++;
+            }
+
+            return deleted;
         }
     }
 }

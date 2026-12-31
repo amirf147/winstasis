@@ -37,7 +37,9 @@ namespace WinStasis.Adapters
 
             var pidCache = new Dictionary<uint, string>();
             var desktopNumbers = _desktopHelper.GetDesktopNumbers();
+            var displays = EnumerateDisplays();
             var windows = new List<LiveWindow>();
+            var filteredWindows = options.IncludeFiltered ? new List<FilteredWindow>() : null;
 
             using IContainerTabProvider? tabProvider = options.IncludeTabs
                 ? new UiAutomationTabReader()
@@ -63,6 +65,7 @@ namespace WinStasis.Adapters
                 }
 
                 string processName = ResolveProcessName(pid, pidCache);
+                string className = GetWindowClassName(hWnd);
                 long style = GetWindowLongPtr(hWnd, GWL_STYLE).ToInt64();
                 long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
                 IntPtr owner = GetWindow(hWnd, GW_OWNER);
@@ -91,8 +94,15 @@ namespace WinStasis.Adapters
                     Width: classWidth,
                     Height: classHeight);
 
-                if (!WindowClassifier.IsAppWindow(metadata))
+                WindowClassificationResult classification = WindowClassifier.Classify(metadata);
+                if (!classification.IsAppWindow)
                 {
+                    filteredWindows?.Add(new FilteredWindow(
+                        Hwnd: hWnd.ToInt64(),
+                        ProcessName: string.IsNullOrEmpty(processName) ? "Unknown" : processName,
+                        Title: title,
+                        ClassName: className,
+                        Reason: classification.Reason));
                     continue;
                 }
 
@@ -109,7 +119,7 @@ namespace WinStasis.Adapters
                 string[] tabs = tabProvider?.ReadWindowTabs(hWnd) ?? Array.Empty<string>();
 
                 WindowDiagnostics? diag = options.IncludeDiagnostics
-                    ? BuildDiagnostics(hWnd, style, exStyle, rawBounds, visibleBounds, placement)
+                    ? BuildDiagnostics(className, style, exStyle, rawBounds, visibleBounds, placement)
                     : null;
 
                 windows.Add(new LiveWindow(
@@ -122,10 +132,11 @@ namespace WinStasis.Adapters
                     IsPinned: isPinned,
                     InstanceToken: token,
                     Tabs: tabs,
-                    Diagnostics: diag));
+                    Diagnostics: diag,
+                    ClassName: className));
             }
 
-            return new DesktopSnapshot(windows, desktopNumbers);
+            return new DesktopSnapshot(windows, desktopNumbers, displays, filteredWindows);
         }
 
         public IReadOnlyDictionary<long, string[]> ReadWindowTabs(IEnumerable<long> hwnds)
@@ -377,30 +388,86 @@ namespace WinStasis.Adapters
                 right: rawRect.Right - visibleRect.Right,
                 bottom: rawRect.Bottom - visibleRect.Bottom);
 
+        private static string GetWindowClassName(IntPtr hWnd)
+        {
+            var classBuilder = new StringBuilder(256);
+            _ = GetClassName(hWnd, classBuilder, classBuilder.Capacity);
+            return classBuilder.ToString();
+        }
+
+        private static IReadOnlyList<DisplayInfo> EnumerateDisplays()
+        {
+            var displays = new List<DisplayInfo>();
+            try
+            {
+                _ = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMonitor, IntPtr _, ref NativeRect _, IntPtr _) =>
+                {
+                    var monitorInfo = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+                    if (GetMonitorInfo(hMonitor, ref monitorInfo))
+                    {
+                        uint dpiX = 96;
+                        uint dpiY = 96;
+                        try
+                        {
+                            if (GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, out uint dx, out uint dy) == 0 && dx > 0 && dy > 0)
+                            {
+                                dpiX = dx;
+                                dpiY = dy;
+                            }
+                        }
+                        catch
+                        {
+                        }
+
+                        displays.Add(new DisplayInfo
+                        {
+                            MonitorArea = new WindowRect(
+                                monitorInfo.rcMonitor.Left,
+                                monitorInfo.rcMonitor.Top,
+                                monitorInfo.rcMonitor.Right,
+                                monitorInfo.rcMonitor.Bottom),
+                            WorkArea = new WindowRect(
+                                monitorInfo.rcWork.Left,
+                                monitorInfo.rcWork.Top,
+                                monitorInfo.rcWork.Right,
+                                monitorInfo.rcWork.Bottom),
+                            DpiX = (int)dpiX,
+                            DpiY = (int)dpiY,
+                            IsPrimary = (monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0
+                        });
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch
+            {
+            }
+
+            return displays;
+        }
+
         private static WindowDiagnostics GetWindowDiagnostics(IntPtr hWnd)
         {
+            string className = GetWindowClassName(hWnd);
             long style = GetWindowLongPtr(hWnd, GWL_STYLE).ToInt64();
             long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
             WindowRect rawRect = GetWindowBounds(hWnd);
             WindowRect visibleRect = GetVisibleWindowBounds(hWnd, rawRect);
             WindowPlacement placement = GetWindowPlacement(hWnd);
-            return BuildDiagnostics(hWnd, style, exStyle, rawRect, visibleRect, placement);
+            return BuildDiagnostics(className, style, exStyle, rawRect, visibleRect, placement);
         }
 
         private static WindowDiagnostics BuildDiagnostics(
-            IntPtr hWnd,
+            string className,
             long style,
             long exStyle,
             WindowRect rawRect,
             WindowRect visibleRect,
             WindowPlacement placement)
         {
-            var classBuilder = new StringBuilder(256);
-            _ = GetClassName(hWnd, classBuilder, classBuilder.Capacity);
-
             return new WindowDiagnostics
             {
-                ClassName = classBuilder.ToString(),
+                ClassName = className,
                 Style = style,
                 ExStyle = exStyle,
                 RawWin32Rect = rawRect,
@@ -501,6 +568,18 @@ namespace WinStasis.Adapters
 
         [DllImport("user32.dll")]
         private static extern IntPtr MonitorFromRect([In] ref NativeRect lprc, uint dwFlags);
+
+        private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref NativeRect lprcMonitor, IntPtr dwData);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        private const int MDT_EFFECTIVE_DPI = 0;
+        private const uint MONITORINFOF_PRIMARY = 0x00000001;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct NativeRect
