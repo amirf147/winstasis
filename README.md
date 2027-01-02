@@ -1,7 +1,8 @@
 # WinStasis
 
-[![GitHub Downloads](https://img.shields.io/github/downloads/amirf147/winstasis/total?label=GitHub%20Downloads)](https://github.com/amirf147/winstasis/releases)
+[![Downloads](https://img.shields.io/github/downloads/amirf147/winstasis/total?label=Downloads)](https://github.com/amirf147/winstasis/releases)
 [![Latest Release](https://img.shields.io/github/v/release/amirf147/winstasis)](https://github.com/amirf147/winstasis/releases/latest)
+[![WinGet](https://img.shields.io/winget/v/amirf147.WinStasis?label=WinGet)](#install-via-winget)
 
 **A native C# Window Session Manager for Windows 10 and 11.**
 
@@ -28,6 +29,9 @@ For architectural internals and design rationale, see [CONTEXT.md](CONTEXT.md), 
 ### Install via WinGet
 ```powershell
 winget install amirf147.WinStasis
+
+# Upgrade an existing installation
+winget upgrade amirf147.WinStasis
 ```
 *(You can also download `winst.exe` directly from [GitHub Releases](https://github.com/amirf147/winstasis/releases/latest).)*
 
